@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Granny2 Native (.gr2)",
     "author": "ciupix + Codex",
-    "version": (0, 1, 1),
+    "version": (0, 1, 2),
     "blender": (3, 6, 0),
     "location": "File > Import-Export",
     "description": "Import and export Granny2 .gr2 files with native parsers",
@@ -301,7 +301,6 @@ if bpy is not None:
 
     def _insert_static_pose_keys(action, armature, animation, track_group_by_name, end_frame):
         keyed_bones = set()
-        frames = (1.0, end_frame)
         for track_group_name in animation.track_group_names:
             track_group = track_group_by_name.get(track_group_name)
             if track_group is None:
@@ -310,51 +309,99 @@ if bpy is not None:
                 pose_bone = armature.pose.bones.get(track.name)
                 if pose_bone is None:
                     continue
-                if track.position is not None and track.position.control_values:
+                frames, locations, rotations = _track_pose_basis_samples(
+                    armature,
+                    track,
+                    animation.duration,
+                    animation.time_step,
+                    end_frame,
+                )
+                if not frames:
+                    continue
+                if locations:
                     data_path = _bone_data_path(track.name, "location")
-                    _add_curve_vector_keys(action, armature, data_path, track.position, animation.duration, animation.time_step, 3)
-                    keyed_bones.add(track.name)
-                elif track.position is not None and len(track.position.sample_value) >= 3:
-                    data_path = _bone_data_path(track.name, "location")
-                    for axis, value in enumerate(track.position.sample_value[:3]):
-                        _add_static_fcurve(action, armature, data_path, axis, frames, float(value))
-                    keyed_bones.add(track.name)
-                if track.orientation is not None and track.orientation.control_values:
+                    for axis in range(3):
+                        _add_keyed_fcurve(action, armature, data_path, axis, frames, [value[axis] for value in locations])
+                if rotations:
                     pose_bone.rotation_mode = "QUATERNION"
                     data_path = _bone_data_path(track.name, "rotation_quaternion")
-                    _add_curve_quaternion_keys(action, armature, data_path, track.orientation, animation.duration, animation.time_step)
-                    keyed_bones.add(track.name)
-                elif track.orientation is not None and len(track.orientation.sample_value) >= 4:
-                    pose_bone.rotation_mode = "QUATERNION"
-                    x, y, z, w = track.orientation.sample_value[:4]
-                    data_path = _bone_data_path(track.name, "rotation_quaternion")
-                    for axis, value in enumerate((w, x, y, z)):
-                        _add_static_fcurve(action, armature, data_path, axis, frames, float(value))
-                    keyed_bones.add(track.name)
+                    for axis in range(4):
+                        _add_keyed_fcurve(action, armature, data_path, axis, frames, [value[axis] for value in rotations])
+                keyed_bones.add(track.name)
         return len(keyed_bones)
 
 
-    def _add_curve_vector_keys(action, armature, data_path, curve, duration, time_step, dimension):
+    def _track_pose_basis_samples(armature, track, duration, time_step, end_frame):
         from .gr2.animation import sample_curve_values
 
-        _, values = sample_curve_values(curve, duration, time_step)
+        count = 0
+        position_values = []
+        orientation_values = []
+        if track.position is not None:
+            if track.position.control_values:
+                _, position_values = sample_curve_values(track.position, duration, time_step)
+            elif len(track.position.sample_value) >= 3:
+                position_values = [track.position.sample_value[:3], track.position.sample_value[:3]]
+            count = max(count, len(position_values))
+        if track.orientation is not None:
+            if track.orientation.control_values:
+                _, orientation_values = sample_curve_values(track.orientation, duration, time_step)
+            elif len(track.orientation.sample_value) >= 4:
+                orientation_values = [track.orientation.sample_value[:4], track.orientation.sample_value[:4]]
+            count = max(count, len(orientation_values))
+        if count <= 0:
+            return (), (), ()
+
+        rest_position, rest_orientation = _rest_local_transform(armature, track.name)
+        positions = _expand_samples(position_values, count, rest_position)
+        orientations = _expand_samples(orientation_values, count, rest_orientation)
+        frames = _sample_frames(count) if count > 2 else (1.0, end_frame)
+        locations = []
+        rotations = []
+        for position, orientation in zip(positions, orientations):
+            location, rotation = _to_pose_basis_transform(armature, track.name, position, orientation)
+            locations.append(location)
+            rotations.append(rotation)
+        return frames, locations, rotations
+
+
+    def _expand_samples(values, count, fallback):
         if not values:
-            return
-        frames = _sample_frames(len(values))
-        for axis in range(dimension):
-            _add_keyed_fcurve(action, armature, data_path, axis, frames, [value[axis] for value in values])
+            return [fallback] * count
+        if len(values) >= count:
+            return list(values[:count])
+        return list(values) + [values[-1]] * (count - len(values))
 
 
-    def _add_curve_quaternion_keys(action, armature, data_path, curve, duration, time_step):
-        from .gr2.animation import sample_curve_values
+    def _rest_local_transform(armature, bone_name):
+        matrix = _rest_local_matrix(armature, bone_name)
+        if matrix is None:
+            return (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)
+        quat = matrix.to_quaternion()
+        return tuple(matrix.translation), (quat.x, quat.y, quat.z, quat.w)
 
-        _, sampled_values = sample_curve_values(curve, duration, time_step)
-        values = [(value[3], value[0], value[1], value[2]) for value in sampled_values]
-        if not values:
-            return
-        frames = _sample_frames(len(values))
-        for axis in range(4):
-            _add_keyed_fcurve(action, armature, data_path, axis, frames, [value[axis] for value in values])
+
+    def _to_pose_basis_transform(armature, bone_name, position, orientation):
+        from mathutils import Matrix, Quaternion, Vector  # type: ignore
+
+        rest = _rest_local_matrix(armature, bone_name)
+        if rest is None:
+            x, y, z, w = orientation[:4]
+            return tuple(position[:3]), (w, x, y, z)
+        x, y, z, w = orientation[:4]
+        local = Matrix.Translation(Vector(position[:3])) @ Quaternion((w, x, y, z)).to_matrix().to_4x4()
+        basis = rest.inverted() @ local
+        rotation = basis.to_quaternion()
+        return tuple(basis.translation), (rotation.w, rotation.x, rotation.y, rotation.z)
+
+
+    def _rest_local_matrix(armature, bone_name):
+        bone = armature.data.bones.get(bone_name)
+        if bone is None:
+            return None
+        if bone.parent is None:
+            return bone.matrix_local.copy()
+        return bone.parent.matrix_local.inverted() @ bone.matrix_local
 
 
     def _sample_frames(sample_count):

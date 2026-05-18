@@ -689,8 +689,9 @@ def test_blender_importer_uses_clean_section_loader():
     assert "extract_animation_set(animation_loaded)" in execute_body
     assert "_create_animation_actions(animation_set, armatures)" in source
     assert "_insert_static_pose_keys(" in source
-    assert "_add_curve_quaternion_keys(" in source
-    assert "sample_curve_values(curve, duration, time_step)" in source
+    assert "_track_pose_basis_samples(" in source
+    assert "_to_pose_basis_transform(" in source
+    assert "sample_curve_values(track.orientation, duration, time_step)" in source
 
 
 def test_animation_metadata_pixo_run_when_available():

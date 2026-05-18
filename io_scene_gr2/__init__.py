@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Granny2 Native (.gr2)",
     "author": "ciupix + Codex",
-    "version": (0, 1, 0),
+    "version": (0, 1, 1),
     "blender": (3, 6, 0),
     "location": "File > Import-Export",
     "description": "Import and export Granny2 .gr2 files with native parsers",
@@ -71,6 +71,11 @@ if bpy is not None:
         import_animations: BoolProperty(
             name="Import Animations",
             description="Create Blender actions from Granny animation metadata",
+            default=True,
+        )
+        shade_smooth: BoolProperty(
+            name="Shade Smooth",
+            description="Use smooth polygon shading on imported meshes",
             default=True,
         )
         animation_filepath: StringProperty(
@@ -151,6 +156,10 @@ if bpy is not None:
                     for polygon in mesh.polygons[start:end]:
                         polygon.material_index = group.material_index
                 mesh.update()
+                if self.shade_smooth:
+                    for polygon in mesh.polygons:
+                        polygon.use_smooth = True
+                    mesh.update()
                 if self.import_uvs and geometry.uvs and mesh.polygons:
                     uv_layer = mesh.uv_layers.new(name="UVMap")
                     for polygon in mesh.polygons:
@@ -383,6 +392,9 @@ if bpy is not None:
 
 
     def _bone_world_matrices(skeleton, Matrix, Quaternion, Vector, scale):
+        inverse_world_matrices = _bone_inverse_world_matrices(skeleton, Matrix, Vector, scale)
+        if inverse_world_matrices is not None:
+            return inverse_world_matrices
         matrices = []
         for bone in skeleton.bones:
             x, y, z, w = bone.transform.orientation
@@ -391,6 +403,29 @@ if bpy is not None:
                 matrices.append(matrices[bone.parent_index] @ local)
             else:
                 matrices.append(local)
+        return matrices
+
+
+    def _bone_inverse_world_matrices(skeleton, Matrix, Vector, scale):
+        matrices = []
+        for bone in skeleton.bones:
+            values = bone.inverse_world_transform
+            if len(values) != 16:
+                return None
+            try:
+                inverse_world = Matrix(
+                    (
+                        values[0:4],
+                        values[4:8],
+                        values[8:12],
+                        values[12:16],
+                    )
+                ).transposed()
+                world = inverse_world.inverted()
+            except Exception:
+                return None
+            world.translation = Vector(world.translation) * scale
+            matrices.append(world)
         return matrices
 
 

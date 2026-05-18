@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Granny2 Native (.gr2)",
     "author": "ciupix + Codex",
-    "version": (0, 1, 3),
+    "version": (0, 1, 4),
     "blender": (3, 6, 0),
     "location": "File > Import-Export",
     "description": "Import and export Granny2 .gr2 files with native parsers",
@@ -249,6 +249,11 @@ if bpy is not None:
                 pose_bone["gr2_local_orientation_xyzw"] = tuple(bone.transform.orientation)
             if data_bone is not None and bone.inverse_world_transform:
                 data_bone["gr2_inverse_world_transform"] = tuple(bone.inverse_world_transform)
+            if data_bone is not None and bone.index < len(world_matrices):
+                granny_local = _granny_local_matrix(bone, world_matrices)
+                blender_local = _bone_rest_local_matrix(data_bone)
+                data_bone["gr2_granny_rest_local"] = _matrix_to_tuple(granny_local)
+                data_bone["gr2_axis_remap"] = _matrix_to_tuple(granny_local.inverted() @ blender_local)
         armature_obj.select_set(False)
         for obj in previous_selected:
             obj.select_set(True)
@@ -386,7 +391,7 @@ if bpy is not None:
 
 
     def _rest_local_transform(armature, bone_name):
-        matrix = _rest_local_matrix(armature, bone_name)
+        matrix = _granny_rest_local_matrix(armature, bone_name)
         if matrix is None:
             return (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)
         quat = matrix.to_quaternion()
@@ -396,15 +401,64 @@ if bpy is not None:
     def _to_pose_basis_transform(armature, bone_name, position, orientation):
         from mathutils import Matrix, Quaternion, Vector  # type: ignore
 
-        rest = _rest_local_matrix(armature, bone_name)
+        rest = _granny_rest_local_matrix(armature, bone_name)
+        remap = _axis_remap_matrix(armature, bone_name)
         if rest is None:
             x, y, z, w = orientation[:4]
             return tuple(position[:3]), (w, x, y, z)
         x, y, z, w = orientation[:4]
         local = Matrix.Translation(Vector(position[:3])) @ Quaternion((w, x, y, z)).to_matrix().to_4x4()
         basis = rest.inverted() @ local
+        if remap is not None:
+            basis = remap.inverted() @ basis @ remap
         rotation = basis.to_quaternion()
         return tuple(basis.translation), (rotation.w, rotation.x, rotation.y, rotation.z)
+
+
+    def _granny_rest_local_matrix(armature, bone_name):
+        bone = armature.data.bones.get(bone_name)
+        if bone is None:
+            return None
+        return _matrix_from_tuple(bone.get("gr2_granny_rest_local"))
+
+
+    def _axis_remap_matrix(armature, bone_name):
+        bone = armature.data.bones.get(bone_name)
+        if bone is None:
+            return None
+        return _matrix_from_tuple(bone.get("gr2_axis_remap"))
+
+
+    def _bone_rest_local_matrix(bone):
+        if bone.parent is None:
+            return bone.matrix_local.copy()
+        return bone.parent.matrix_local.inverted() @ bone.matrix_local
+
+
+    def _granny_local_matrix(bone, world_matrices):
+        matrix = world_matrices[bone.index].copy()
+        if 0 <= bone.parent_index < len(world_matrices):
+            return world_matrices[bone.parent_index].inverted() @ matrix
+        return matrix
+
+
+    def _matrix_to_tuple(matrix):
+        return tuple(float(matrix[row][column]) for row in range(4) for column in range(4))
+
+
+    def _matrix_from_tuple(values):
+        if values is None or len(values) != 16:
+            return None
+        from mathutils import Matrix  # type: ignore
+
+        return Matrix(
+            (
+                values[0:4],
+                values[4:8],
+                values[8:12],
+                values[12:16],
+            )
+        )
 
 
     def _rest_local_matrix(armature, bone_name):
@@ -500,17 +554,25 @@ if bpy is not None:
 
     def _bone_tail(skeleton, bone_index, world_matrices, child_map, Vector, scale):
         head = world_matrices[bone_index].translation
+        matrix_direction = world_matrices[bone_index].to_quaternion() @ Vector((0.0, 1.0, 0.0))
+        if matrix_direction.length > 0.0001:
+            length = _bone_display_length(skeleton, bone_index, world_matrices, child_map, scale)
+            return head + matrix_direction.normalized() * length
+        return head + Vector((0.0, max(0.25 * scale, 0.001), 0.0))
+
+
+    def _bone_display_length(skeleton, bone_index, world_matrices, child_map, scale):
+        head = world_matrices[bone_index].translation
         for child_index in child_map.get(bone_index, []):
             child_head = world_matrices[child_index].translation
             if (child_head - head).length > 0.0001:
-                return child_head
+                return max((child_head - head).length, 0.25 * scale)
         parent_index = skeleton.bones[bone_index].parent_index
         if 0 <= parent_index < len(world_matrices):
             direction = head - world_matrices[parent_index].translation
             if direction.length > 0.0001:
-                return head + direction.normalized() * max(direction.length * 0.35, 0.25 * scale)
-        direction = world_matrices[bone_index].to_quaternion() @ Vector((1.0, 0.0, 0.0))
-        return head + direction.normalized() * max(0.25 * scale, 0.001)
+                return max(direction.length * 0.35, 0.25 * scale)
+        return max(0.25 * scale, 0.001)
 
 
     def _matching_armature(geometry, armatures):

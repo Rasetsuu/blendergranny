@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Granny2 Native (.gr2)",
     "author": "ciupix + Codex",
-    "version": (0, 1, 2),
+    "version": (0, 1, 3),
     "blender": (3, 6, 0),
     "location": "File > Import-Export",
     "description": "Import and export Granny2 .gr2 files with native parsers",
@@ -123,7 +123,7 @@ if bpy is not None:
                 if skeleton.bones
             ]
             if animation_set is not None:
-                _create_animation_actions(animation_set, armatures)
+                _create_animation_actions(animation_set, armatures, context.scene)
             texture_roots = _parse_texture_roots(self.texture_search_roots)
             made = 0
             for geometry in geometries:
@@ -258,14 +258,19 @@ if bpy is not None:
         return armature_obj
 
 
-    def _create_animation_actions(animation_set, armatures):
+    def _create_animation_actions(animation_set, armatures, scene=None):
         if not animation_set.animations:
             return
         armature_by_name = {armature.name: armature for armature in armatures}
         track_group_by_name = {track_group.name: track_group for track_group in animation_set.track_groups}
         fallback = armatures[0] if armatures else None
+        max_frame = 1
+        best_time_step = 0.0
         for animation in animation_set.animations:
             frame_count = max(1, int(round(animation.duration / animation.time_step))) if animation.time_step > 0 else 1
+            max_frame = max(max_frame, frame_count + 1)
+            if animation.time_step > 0:
+                best_time_step = animation.time_step
             targets = [
                 (name, armature_by_name[name])
                 for name in animation.track_group_names
@@ -297,6 +302,13 @@ if bpy is not None:
                     float(frame_count + 1),
                 )
                 action["gr2_static_keyed_bones"] = keyed_bones
+        if scene is not None and max_frame > 1:
+            scene.frame_start = 1
+            scene.frame_end = max_frame
+            scene.frame_set(1)
+            if best_time_step > 0:
+                fps = max(1, min(240, int(round(1.0 / best_time_step))))
+                scene.render.fps = fps
 
 
     def _insert_static_pose_keys(action, armature, animation, track_group_by_name, end_frame):
@@ -419,6 +431,8 @@ if bpy is not None:
         fcurve.keyframe_points.add(len(frames))
         for point, frame, value in zip(fcurve.keyframe_points, frames, values):
             point.co = (frame, value)
+            point.interpolation = "LINEAR"
+        fcurve.extrapolation = "CONSTANT"
         fcurve.update()
 
 

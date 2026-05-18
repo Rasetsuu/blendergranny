@@ -687,11 +687,14 @@ def test_blender_importer_uses_clean_section_loader():
     assert "DEFAULT_RESEARCH_LIB" not in execute_body
     assert "animation_filepath" in execute_body
     assert "extract_animation_set(animation_loaded)" in execute_body
-    assert "_create_animation_actions(animation_set, armatures)" in source
+    assert "_create_animation_actions(animation_set, armatures, context.scene)" in source
     assert "_insert_static_pose_keys(" in source
     assert "_track_pose_basis_samples(" in source
     assert "_to_pose_basis_transform(" in source
     assert "sample_curve_values(track.orientation, duration, time_step)" in source
+    assert 'point.interpolation = "LINEAR"' in source
+    assert 'fcurve.extrapolation = "CONSTANT"' in source
+    assert "scene.frame_end = max_frame" in source
 
 
 def test_animation_metadata_pixo_run_when_available():

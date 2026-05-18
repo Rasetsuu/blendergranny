@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Granny2 Native (.gr2)",
     "author": "ciupix + Codex",
-    "version": (0, 1, 4),
+    "version": (0, 1, 5),
     "blender": (3, 6, 0),
     "location": "File > Import-Export",
     "description": "Import and export Granny2 .gr2 files with native parsers",
@@ -51,6 +51,11 @@ if bpy is not None:
         import_uvs: BoolProperty(
             name="Import UVs",
             description="Create UV layer when texture coordinates exist",
+            default=True,
+        )
+        flip_uv_v: BoolProperty(
+            name="Flip UV V",
+            description="Flip texture V coordinates from Granny image space into Blender UV space",
             default=True,
         )
         import_vertices_without_faces: BoolProperty(
@@ -166,7 +171,8 @@ if bpy is not None:
                         for loop_index in polygon.loop_indices:
                             vertex_index = mesh.loops[loop_index].vertex_index
                             if vertex_index < len(geometry.uvs):
-                                uv_layer.data[loop_index].uv = geometry.uvs[vertex_index]
+                                u, v = geometry.uvs[vertex_index]
+                                uv_layer.data[loop_index].uv = (u, 1.0 - v) if self.flip_uv_v else (u, v)
                 obj = bpy.data.objects.new(geometry.name, mesh)
                 obj["gr2_source"] = str(gr2_file.path)
                 obj["gr2_vertex_count"] = geometry.vertex_count
@@ -205,6 +211,7 @@ if bpy is not None:
         from mathutils import Matrix, Quaternion, Vector  # type: ignore
 
         armature_data = bpy.data.armatures.new(skeleton.name)
+        armature_data.display_type = "STICK"
         armature_obj = bpy.data.objects.new(skeleton.name, armature_data)
         collection.objects.link(armature_obj)
 
@@ -566,13 +573,13 @@ if bpy is not None:
         for child_index in child_map.get(bone_index, []):
             child_head = world_matrices[child_index].translation
             if (child_head - head).length > 0.0001:
-                return max((child_head - head).length, 0.25 * scale)
+                return max(min((child_head - head).length * 0.25, 6.0 * scale), 0.35 * scale)
         parent_index = skeleton.bones[bone_index].parent_index
         if 0 <= parent_index < len(world_matrices):
             direction = head - world_matrices[parent_index].translation
             if direction.length > 0.0001:
-                return max(direction.length * 0.35, 0.25 * scale)
-        return max(0.25 * scale, 0.001)
+                return max(min(direction.length * 0.20, 4.0 * scale), 0.35 * scale)
+        return max(0.35 * scale, 0.001)
 
 
     def _matching_armature(geometry, armatures):

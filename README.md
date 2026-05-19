@@ -112,8 +112,8 @@ runtime addon must stay clean and redistributable.
 ## ☕ Support
 
 <p align="center">
-  <strong>If this project helps you, consider fueling the reverse-engineering with coffee!</strong><br>
+  <sub>fuel the reverse-engineering</sub><br><br>
   <a href="https://buymeacoffee.com/CiupiX">
-    <img src="https://img.buymeacoffee.com/button-api/?text=Buy me a coffee&emoji=&slug=CiupiX&button_colour=FF813F&font_colour=ffffff&font_family=Cookie&outline_colour=000000&coffee_colour=FFDD00" />
+    <img src="https://cdn.buymeacoffee.com/buttons/v2/default-yellow.png" width="180" alt="Buy Me a Coffee">
   </a>
 </p>

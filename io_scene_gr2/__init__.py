@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Granny2 Native (.gr2)",
     "author": "ciupix + Codex",
-    "version": (0, 1, 5),
+    "version": (0, 1, 43),
     "blender": (3, 6, 0),
     "location": "File > Import-Export",
     "description": "Import and export Granny2 .gr2 files with native parsers",
@@ -14,15 +14,15 @@ bl_info = {
 def _load_bpy():
     try:
         import bpy  # type: ignore
-        from bpy_extras.io_utils import ImportHelper  # type: ignore
+        from bpy_extras.io_utils import ExportHelper, ImportHelper  # type: ignore
         from pathlib import Path
         from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty  # type: ignore
     except Exception:
-        return None, None, None, None, None, None, None
-    return bpy, ImportHelper, Path, BoolProperty, FloatProperty, IntProperty, StringProperty
+        return None, None, None, None, None, None, None, None
+    return bpy, ExportHelper, ImportHelper, Path, BoolProperty, FloatProperty, IntProperty, StringProperty
 
 
-bpy, ImportHelper, Path, BoolProperty, FloatProperty, IntProperty, StringProperty = _load_bpy()
+bpy, ExportHelper, ImportHelper, Path, BoolProperty, FloatProperty, IntProperty, StringProperty = _load_bpy()
 
 
 if bpy is not None:
@@ -205,6 +205,72 @@ if bpy is not None:
 
     def menu_func_import(self, context):
         self.layout.operator(IMPORT_SCENE_OT_gr2_native.bl_idname, text="Granny2 (.gr2)")
+
+
+    class EXPORT_SCENE_OT_gr2_native(bpy.types.Operator, ExportHelper):
+        bl_idname = "export_scene.gr2_native"
+        bl_label = "Export Granny2 Raw (.gr2 WIP)"
+        bl_options = {"REGISTER"}
+
+        filename_ext = ".gr2"
+        filter_glob: StringProperty(default="*.gr2;*.GR2", options={"HIDDEN"})
+        selected_only: BoolProperty(
+            name="Selected Only",
+            description="Export selected meshes and referenced armatures",
+            default=True,
+        )
+        apply_modifiers: BoolProperty(
+            name="Apply Modifiers",
+            description="Collect evaluated mesh data before raw GR2 writing",
+            default=False,
+        )
+        scale: FloatProperty(
+            name="Scale",
+            description="Scale exported vertex positions",
+            default=1.0,
+            min=0.0001,
+            max=10000.0,
+        )
+        flip_uv_v: BoolProperty(
+            name="Flip UV V",
+            description="Convert Blender UV V back to Granny image-space V",
+            default=True,
+        )
+
+        def execute(self, context):
+            from .gr2.export import collect_export_scene, write_export_manifest
+            from .gr2.write import write_raw_gr2
+
+            scene = collect_export_scene(
+                context,
+                selected_only=self.selected_only,
+                apply_modifiers=self.apply_modifiers,
+                scale=self.scale,
+                flip_uv_v=self.flip_uv_v,
+            )
+            if not scene.meshes:
+                self.report({"ERROR"}, "No mesh objects available for GR2 export")
+                return {"CANCELLED"}
+
+            try:
+                write_raw_gr2(self.filepath, scene)
+            except ValueError as exc:
+                self.report({"ERROR"}, str(exc))
+                return {"CANCELLED"}
+            manifest_path = Path(self.filepath).with_suffix(Path(self.filepath).suffix + ".export.json")
+            write_export_manifest(manifest_path, scene)
+            self.report(
+                {"INFO"},
+                (
+                    f"Exported raw GR2: {scene.mesh_count} meshes, {scene.skeleton_count} skeletons, "
+                    f"{scene.vertex_count} vertices, {scene.triangle_count} triangles"
+                ),
+            )
+            return {"FINISHED"}
+
+
+    def menu_func_export(self, context):
+        self.layout.operator(EXPORT_SCENE_OT_gr2_native.bl_idname, text="Granny2 Raw WIP (.gr2)")
 
 
     def _create_armature_object(context, collection, skeleton, scale):
@@ -653,11 +719,15 @@ if bpy is not None:
 
     def register():
         bpy.utils.register_class(IMPORT_SCENE_OT_gr2_native)
+        bpy.utils.register_class(EXPORT_SCENE_OT_gr2_native)
         bpy.types.TOPBAR_MT_file_import.append(menu_func_import)
+        bpy.types.TOPBAR_MT_file_export.append(menu_func_export)
 
 
     def unregister():
+        bpy.types.TOPBAR_MT_file_export.remove(menu_func_export)
         bpy.types.TOPBAR_MT_file_import.remove(menu_func_import)
+        bpy.utils.unregister_class(EXPORT_SCENE_OT_gr2_native)
         bpy.utils.unregister_class(IMPORT_SCENE_OT_gr2_native)
 
 else:

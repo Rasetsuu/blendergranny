@@ -1,7 +1,7 @@
 # Blender Granny2 Native Addon
 
 Clean-room Blender addon for importing Granny2 `.gr2` files. Export support is
-planned.
+in progress.
 
 ## Status
 
@@ -48,7 +48,22 @@ shared libraries.
 | Mesh import | Working |
 | Skeleton import | Working |
 | Animation import | Working, needs broader visual QA |
-| Export | Planned |
+| Export | WIP: raw mesh + skeleton + weight `.gr2` writer works on local character round-trip |
+
+Current exporter writes uncompressed mesh geometry, UVs, material slots, triangle
+material groups, texture paths/sizes, skeleton names/parents, imported Granny
+bind transforms, bone bindings, vertex weights, and 16-bit/32-bit triangle
+indices. Animations and BitKnit2 export are next milestones.
+
+Exported raw files include Granny-compatible file CRCs computed over the section
+table and following payload bytes.
+
+Exporter also writes a root `Models` array with model mesh bindings so Granny
+Viewer can attach exported meshes to a scene model.
+
+Exporter writes `ArtToolInfo` axis metadata with `UpVector=(0, 0, 1)`, matching
+Blender/Metin Z-up character data so Granny Viewer can open files upright by
+default.
 
 ## Development
 
@@ -62,6 +77,12 @@ Run Blender smoke import:
 
 ```bash
 blender --background --python tools/blender_smoke_import.py -- --no-textures path/to/file.gr2
+```
+
+Run exporter collection smoke test:
+
+```bash
+blender --background --factory-startup --python tools/blender_export_collect_smoke.py
 ```
 
 Private sample roots are optional. Tests skip unavailable files. To enable local

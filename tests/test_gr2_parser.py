@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -77,6 +78,7 @@ from io_scene_gr2.gr2.file import read_gr2
 from io_scene_gr2.gr2.fixup import load_sections
 from io_scene_gr2.gr2.animation import extract_animation_set, sample_curve_values
 from io_scene_gr2.gr2.geometry import extract_mesh_geometries
+from io_scene_gr2.gr2.material import extract_materials
 from io_scene_gr2.gr2.skeleton import extract_skeletons
 from io_scene_gr2.gr2.texture import resolve_texture_path, texture_basename
 from io_scene_gr2.gr2.types import summarize_meshes, summarize_root_object
@@ -695,6 +697,141 @@ def test_blender_importer_uses_clean_section_loader():
     assert 'point.interpolation = "LINEAR"' in source
     assert 'fcurve.extrapolation = "CONSTANT"' in source
     assert "scene.frame_end = max_frame" in source
+
+
+def test_raw_writer_round_trips_minimal_mesh(tmp_path):
+    from io_scene_gr2.gr2.export import ExportMesh, ExportScene, ExportVertex
+    from io_scene_gr2.gr2.write import write_raw_gr2
+
+    scene = ExportScene(
+        meshes=(
+            ExportMesh(
+                name="Triangle",
+                vertices=(
+                    ExportVertex((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0), ()),
+                    ExportVertex((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0), ()),
+                    ExportVertex((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0), ()),
+                ),
+                indices=(0, 1, 2),
+                material_names=("Body",),
+                material_indices=(0,),
+                material_texture_files=("textures/body.dds",),
+                material_texture_sizes=((256, 128),),
+            ),
+        ),
+        skeletons=(),
+    )
+    path = write_raw_gr2(tmp_path / "triangle.gr2", scene)
+    gr2 = read_gr2(path)
+    assert gr2.header.crc == zlib.crc32(path.read_bytes()[32 + gr2.header.section_array_offset:]) & 0xFFFFFFFF
+    geometries = extract_mesh_geometries(load_sections(read_gr2(path)))
+    assert len(geometries) == 1
+    assert geometries[0].name == "Triangle"
+    assert geometries[0].positions == tuple(vertex.position for vertex in scene.meshes[0].vertices)
+    assert geometries[0].normals == tuple(vertex.normal for vertex in scene.meshes[0].vertices)
+    assert geometries[0].uvs == tuple(vertex.uv for vertex in scene.meshes[0].vertices)
+    assert geometries[0].triangles == ((0, 1, 2),)
+    assert geometries[0].materials[0].name == "Body"
+    assert geometries[0].materials[0].texture_file == "textures/body.dds"
+    assert geometries[0].materials[0].texture_size == (256, 128)
+    assert geometries[0].triangle_groups[0].material_index == 0
+    material = extract_materials(load_sections(read_gr2(path)))[0]
+    assert material.name == "Body"
+    assert material.texture_file == "textures/body.dds"
+    root = summarize_root_object(load_sections(read_gr2(path)), max_arrays=8)
+    root_fields = {field["name"]: field for field in root["fields"]}
+    assert root_fields["Textures"]["count"] == 1
+    assert root_fields["VertexDatas"]["count"] == 1
+    assert root_fields["TriTopologies"]["count"] == 1
+    assert root_fields["Models"]["count"] == 1
+    assert root_fields["TrackGroups"]["count"] == 0
+    assert root_fields["Animations"]["count"] == 0
+
+
+def test_raw_writer_round_trips_skeleton_and_weights(tmp_path):
+    from io_scene_gr2.gr2.export import (
+        ExportBone,
+        ExportMesh,
+        ExportScene,
+        ExportSkeleton,
+        ExportVertex,
+        ExportVertexWeight,
+    )
+    from io_scene_gr2.gr2.write import write_raw_gr2
+
+    identity = (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    )
+    child = (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 2.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    )
+    scene = ExportScene(
+        meshes=(
+            ExportMesh(
+                name="WeightedTriangle",
+                vertices=(
+                    ExportVertex((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0), (ExportVertexWeight("Root", 1.0),)),
+                    ExportVertex((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0), (ExportVertexWeight("Child", 1.0),)),
+                    ExportVertex((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0), (ExportVertexWeight("Root", 0.25), ExportVertexWeight("Child", 0.75))),
+                ),
+                indices=(0, 1, 2),
+                material_names=("Skin", "Metal"),
+                material_indices=(0,),
+            ),
+        ),
+        skeletons=(
+            ExportSkeleton(
+                name="Rig",
+                bones=(
+                    ExportBone("Root", "", identity, granny_rest_local=identity, inverse_world_transform=identity),
+                    ExportBone("Child", "Root", child, granny_rest_local=child, inverse_world_transform=identity),
+                ),
+            ),
+        ),
+    )
+    path = write_raw_gr2(tmp_path / "weighted.gr2", scene)
+    loaded = load_sections(read_gr2(path))
+    geometries = extract_mesh_geometries(loaded)
+    skeletons = extract_skeletons(loaded)
+    assert [bone.name for bone in skeletons[0].bones] == ["Root", "Child"]
+    assert skeletons[0].bones[1].parent_index == 0
+    assert skeletons[0].bones[1].transform.position == (0.0, 2.0, 0.0)
+    assert skeletons[0].bones[1].inverse_world_transform == identity
+    assert geometries[0].bone_bindings[0].name == "Root"
+    assert geometries[0].bone_bindings[1].name == "Child"
+    assert geometries[0].vertex_weights[0][0].bone_index == 0
+    assert geometries[0].vertex_weights[1][0].bone_index == 1
+
+
+def test_raw_writer_uses_32bit_indices_when_needed(tmp_path):
+    from io_scene_gr2.gr2.export import ExportMesh, ExportScene, ExportVertex
+    from io_scene_gr2.gr2.write import write_raw_gr2
+
+    vertices = tuple(
+        ExportVertex((float(index), 0.0, 0.0), (0.0, 0.0, 1.0), None, ())
+        for index in range(0x10001)
+    )
+    scene = ExportScene(
+        meshes=(
+            ExportMesh(
+                name="WideMesh",
+                vertices=vertices,
+                indices=(0, 1, 0x10000),
+                material_names=(),
+            ),
+        ),
+        skeletons=(),
+    )
+    geometry = extract_mesh_geometries(load_sections(read_gr2(write_raw_gr2(tmp_path / "wide.gr2", scene))))[0]
+    assert geometry.vertex_count == 0x10001
+    assert geometry.index_count == 3
+    assert geometry.triangles == ((0, 1, 0x10000),)
 
 
 def test_animation_metadata_pixo_run_when_available():

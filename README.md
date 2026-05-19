@@ -1,5 +1,7 @@
 # Blender Granny2 Native Addon
 
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-CiupiX-yellow?style=flat&logo=buymeacoffee)](https://buymeacoffee.com/CiupiX)
+
 Clean-room Blender addon for importing Granny2 `.gr2` files. Export support is
 in progress.
 
@@ -102,3 +104,9 @@ Do not commit proprietary SDK files, Granny/RAD/Oodle binaries, game client
 assets, generated corpora from private assets, Ghidra databases, or decompiled
 source. Research helpers may compare against local private oracles, but the
 runtime addon must stay clean and redistributable.
+
+## Support
+
+If this project helps you, consider buying me a coffee:
+
+[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-CiupiX-yellow?style=for-the-badge&logo=buymeacoffee)](https://buymeacoffee.com/CiupiX)

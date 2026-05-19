@@ -1,6 +1,10 @@
 # Blender Granny2 Native Addon
 
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-CiupiX-yellow?style=flat&logo=buymeacoffee)](https://buymeacoffee.com/CiupiX)
+<p align="center">
+  <a href="https://buymeacoffee.com/CiupiX">
+    <img src="https://img.shields.io/badge/%E2%98%95-Buy%20Me%20a%20Coffee-ff813f?style=for-the-badge&logo=buymeacoffee&logoColor=white" alt="Buy Me a Coffee">
+  </a>
+</p>
 
 Clean-room Blender addon for importing Granny2 `.gr2` files. Export support is
 in progress.
@@ -105,8 +109,11 @@ assets, generated corpora from private assets, Ghidra databases, or decompiled
 source. Research helpers may compare against local private oracles, but the
 runtime addon must stay clean and redistributable.
 
-## Support
+## ☕ Support
 
-If this project helps you, consider buying me a coffee:
-
-[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-CiupiX-yellow?style=for-the-badge&logo=buymeacoffee)](https://buymeacoffee.com/CiupiX)
+<p align="center">
+  <strong>If this project helps you, consider fueling the reverse-engineering with coffee!</strong><br>
+  <a href="https://buymeacoffee.com/CiupiX">
+    <img src="https://img.buymeacoffee.com/button-api/?text=Buy me a coffee&emoji=&slug=CiupiX&button_colour=FF813F&font_colour=ffffff&font_family=Cookie&outline_colour=000000&coffee_colour=FFDD00" />
+  </a>
+</p>

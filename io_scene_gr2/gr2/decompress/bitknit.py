@@ -1816,6 +1816,22 @@ def make_header_bit_reader(
 
 
 def decompress_bitknit(section: GR2Section, compressed: bytes) -> bytes:
+    if (
+        section.compression == COMPRESSION_BITKNIT2
+        and compressed.startswith(b"\xb1u\x00\x00")
+    ):
+        try:
+            return _decode_bitknit_raw_copy_blocks(compressed, section.expanded_size)
+        except DecompressionUnsupported:
+            pass
+    if section.compression == COMPRESSION_BITKNIT2 and compressed.startswith(b"\xb1u"):
+        try:
+            result = decode_bitknit_state7_stream(compressed, section.expanded_size)
+        except (EOFError, ValueError):
+            pass
+        else:
+            if result.stopped is None and len(result.output) == section.expanded_size:
+                return result.output
     plan = parse_bitknit_plan(section, compressed)
     if plan.is_empty:
         return b""
@@ -1852,10 +1868,11 @@ def decompress_bitknit(section: GR2Section, compressed: bytes) -> bytes:
         and plan.header
         and plan.header.looks_like_bitknit2
     ):
-        try:
-            return _decode_bitknit_raw_copy_blocks(compressed, section.expanded_size)
-        except DecompressionUnsupported:
-            pass
+        if compressed.startswith(b"\xb1u\x00\x00"):
+            try:
+                return _decode_bitknit_raw_copy_blocks(compressed, section.expanded_size)
+            except DecompressionUnsupported:
+                pass
         try:
             result = decode_bitknit_state7_stream(compressed, section.expanded_size)
         except (EOFError, ValueError) as exc:
@@ -1970,31 +1987,33 @@ def _decode_bitknit_raw_copy_blocks(compressed: bytes, expanded_size: int) -> by
         raise DecompressionUnsupported("bitknit raw-copy marker missing")
 
     block_count = (expanded_size + BITKNIT2_BLOCK_OUTPUT_SIZE - 1) // BITKNIT2_BLOCK_OUTPUT_SIZE
-    inter_block_skip = max(0, block_count - 1) * 2
-    prefix_size = len(compressed) - expanded_size - inter_block_skip
-    if prefix_size not in (4, 6, 8):
-        raise DecompressionUnsupported(
-            f"bitknit raw-copy prefix size unsupported: {prefix_size}"
-        )
-    if prefix_size > len(compressed):
-        raise DecompressionUnsupported("bitknit raw-copy prefix exceeds input")
+    last_error = "no stored prefix matched"
+    for prefix_size in (4, 6, 8):
+        if prefix_size > len(compressed):
+            continue
+        output = bytearray()
+        input_offset = prefix_size
+        remaining = expanded_size
+        try:
+            for block_index in range(block_count):
+                if block_index:
+                    if compressed[input_offset:input_offset + 2] != b"\x00\x00":
+                        raise DecompressionUnsupported("bitknit raw-copy block marker missing")
+                    input_offset += 2
+                block_size = min(BITKNIT2_BLOCK_OUTPUT_SIZE, remaining)
+                block_end = input_offset + block_size
+                if block_end > len(compressed):
+                    raise DecompressionUnsupported("bitknit raw-copy block exceeds input")
+                output.extend(compressed[input_offset:block_end])
+                input_offset = block_end
+                if block_size & 1:
+                    input_offset += 1
+                remaining -= block_size
+        except DecompressionUnsupported as exc:
+            last_error = str(exc)
+            continue
 
-    output = bytearray()
-    input_offset = prefix_size
-    remaining = expanded_size
-    for block_index in range(block_count):
-        if block_index:
-            input_offset += 2
-        block_size = min(BITKNIT2_BLOCK_OUTPUT_SIZE, remaining)
-        block_end = input_offset + block_size
-        if block_end > len(compressed):
-            raise DecompressionUnsupported("bitknit raw-copy block exceeds input")
-        output.extend(compressed[input_offset:block_end])
-        input_offset = block_end
-        remaining -= block_size
+        if len(output) == expanded_size and input_offset <= len(compressed):
+            return bytes(output)
 
-    if len(output) != expanded_size:
-        raise DecompressionUnsupported(
-            f"bitknit raw-copy size mismatch: {len(output)}/{expanded_size}"
-        )
-    return bytes(output)
+    raise DecompressionUnsupported(f"bitknit raw-copy decode failed: {last_error}")

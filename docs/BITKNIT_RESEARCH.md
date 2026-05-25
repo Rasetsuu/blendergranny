@@ -430,6 +430,48 @@ Primary BitKnit2 target:
   and `19`. This makes section 6 look like a 32-byte-stride type/member table,
   and the BitKnit control grammar likely emits repeated zero-filled records
   with small u32 tags.
+- `tools/probe_bitknit_compress.py` now calls the 2.11.8 public file-compressor
+  exports against raw buffers, using an external DLL and writing all generated
+  files under ignored `research_artifacts/`. This gives a direct per-buffer
+  BitKnit2 compression oracle without using whole-file preprocessor rewrites.
+- Direct compressor probes show state-7 streams do not need a 48-byte minimum
+  payload. Small compressed streams such as repeated zeros can be shorter than
+  the old research header assumption, so the clean decoder now accepts
+  `0xb1 0x75` BitKnit2 streams before requiring a parsed 48-byte header.
+- Extended length symbols are now encoded cleanly. The formula mirrors the
+  native decode shape: lengths `2..33` use short symbols, and longer matches use
+  `symbol = 0x11f + bit_count` plus swapped extra bits. Synthetic probes now
+  match the 2.11.8 compressor byte-for-byte for repeated `ABCD`, repeated
+  256-byte ramps, deterministic random stored blocks, and the earlier
+  2,560-byte mixed repeat sample.
+- The simple clean encoder now emits multiple state-7 blocks for data above
+  64 KiB, preserving adaptive models and recent-distance state across block
+  boundaries. Synthetic 70 KiB repeated buffers decode as two blocks and are
+  within a few bytes of the 2.11.8 compressor.
+- `tools/compare_bitknit2_compression.py` compares clean output against the
+  direct 2.11.8 compressor for raw buffers or decompressed GR2 sections. On
+  `1306costum_decs.gr2`, all checked sections round-trip with the clean decoder;
+  current size gaps versus the 2.11.8 compressor are mostly token-picking
+  quality, not missing entropy plumbing. The best-effort encoder now tries both
+  near-only and far-match candidates and keeps the smaller valid stream.
+- Encoder token selection now tracks the same recent-distance ring used by the
+  decoder and can encode repeated distances through recent symbols. It also
+  tests recent-biased and unbiased match choices before selecting the smallest
+  valid stream. On `1306costum_decs.gr2`, this reduces the current clean size
+  gap to roughly `+310` bytes for section 0, `+1226` bytes for section 3,
+  `+1178` bytes for section 4, and `+14` bytes for section 6.
+- A lazy-match candidate now emits a literal before short matches when the next
+  byte opens a better match. Best-effort keeps both lazy and greedy candidates.
+  The recent-distance bias is tuned to `+2` bytes so the encoder does not
+  over-prefer shorter recent matches. The lazy-match threshold is now `+1`
+  bytes, which catches index-buffer cases where one literal opens a much better
+  next match. A short-recent candidate allows length-2 recent-distance matches
+  for distances at least `8`, which matches the vertex streams much more
+  closely. A far-match candidate with a `20` byte minimum trims a little more
+  index data by ignoring short far matches that disturb later choices. On
+  `1306costum_decs.gr2`, the current gaps are roughly `+24`
+  bytes for section 0, `+6` bytes for section 3, `+562` bytes for section 4,
+  and `-40` bytes for section 6 versus the direct 2.11.8 compressor.
 - `tools/probe_bitknit_mutations.py` flips header/payload bytes in one Wine
   process and reports output diff counts. Its generated executable and input
   copies stay under ignored `research_artifacts/`.
@@ -437,6 +479,56 @@ Primary BitKnit2 target:
   6 in the primary target differ from direct BitKnit output, likely because file
   loading applies fixups or post-load section transforms. Use it for import
   oracle checks, not raw decompressor hashes.
+- Targeted 2.11.8 encoder RE confirms the remaining section 4 gap is a parser
+  issue, not a missing symbol format. The BitKnit2 encoder at `0x1006a350`
+  keeps 48-byte parse records per output offset. The record starts with a path
+  cost, previous offset, and token marker, followed by a recent-distance state
+  snapshot. The hot loop evaluates literal runs of length `1..4`, match
+  candidates from the hash matcher, and then walks the selected chain backward
+  before emitting symbols.
+- The native literal-cost loop uses the same DLL literal tables: for each of up
+  to four candidate literal bytes it adds the current context table cost based
+  on `(byte - byte_at_last_distance) & 0xff`. Native match emission goes through
+  the same length-symbol helper (`0x1006b2e0`) and distance/recent helper
+  (`0x1006b8f0`) already mirrored by the clean encoder.
+- Trace comparison after the short-recent fix shows section 3 is effectively
+  solved (`+6` bytes versus the direct oracle). Section 4 still differs because
+  the native DP frequently chooses cheaper short recent-distance runs, especially
+  `(length=3, distance=20)` and `(length=7, distance=20)`, while the clean greedy
+  parser overuses distance `4` and locally longer direct/far choices.
+- A clean shortest-path parser prototype now exists in
+  `io_scene_gr2/gr2/bitknit2_encode.py`. It stores one candidate state per
+  output offset, clones DLL adaptive models and the recent-distance ring, scores
+  literal and match choices with model probability costs, reconstructs the token
+  chain, then emits through the normal clean symbol writer. It is our own
+  behavior model, not copied decompiled code.
+- The DP candidate path is intentionally gated behind
+  `GR2_BITKNIT2_ENABLE_DP=1` while it remains research-speed. With the flag set,
+  `1306costum_decs.gr2` section 4 (`deformable_index`) now compresses to
+  `12680` bytes versus the direct 2.11.8 compressor's `12742` bytes (`-62`),
+  and round-trips through the clean decoder. Default export still uses the
+  faster greedy/best-effort candidates.
+- Granny's native `GrannyBitKnitDecompress` accepts section `4` LZ streams once
+  the encoder leaves the final eight bytes as literals for all match types. The
+  previous greedy LZ stream decoded cleanly in the Python model but returned
+  `ok=-256` from the native DLL and lost the final seven bytes after a final
+  recent-distance match. Forcing the last eight bytes to literals makes native
+  DLL output byte-identical on the tested index payload.
+- Public export now uses native-safe entropy BitKnit2 through
+  `encode_bitknit2_native_safe` where Granny's whole-file loader accepts it.
+  Generated files keep valid GR2 CRCs, round-trip through the clean importer,
+  and are checked against the local Granny 2.11.8 loader oracle.
+- Weighted multi-mesh exports exposed file-loader constraints beyond per-section
+  native decompression. Section `0` rejects if its pointer fixups are emitted in
+  writer discovery order; sorting pointer fixups by source offset matches real
+  BitKnit2 files. With sorted fixups and the section `4` tail fix, pure
+  deformable exports now load with section `0` compressed too. Section `3` loads
+  once mixed-marshalling records are sorted and emitted with zero marshalling
+  boundaries. Section `4` loads in whole-file tests when encoded with native-safe
+  LZ BitKnit2; a local 2.11.8 oracle accepted the latest exports with sections
+  `0`, `3`, `4`, and `6` compressed. Public BitKnit2 export now has a fast mode
+  for main/type sections, and a full mode that also compresses sections `3` and
+  `4`.
 
 ## Oracle Hashes
 

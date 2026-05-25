@@ -1,4 +1,5 @@
 import hashlib
+import json
 import os
 from pathlib import Path
 import sys
@@ -834,6 +835,456 @@ def test_raw_writer_uses_32bit_indices_when_needed(tmp_path):
     assert geometry.triangles == ((0, 1, 0x10000),)
 
 
+def test_raw_writer_round_trips_legacy_animation_curves(tmp_path):
+    from io_scene_gr2.gr2.export import (
+        ExportAnimation,
+        ExportBone,
+        ExportMesh,
+        ExportScene,
+        ExportSkeleton,
+        ExportTransformSample,
+        ExportTransformTrack,
+        ExportVertex,
+    )
+    from io_scene_gr2.gr2.write import write_raw_gr2
+
+    identity = (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    )
+    scene = ExportScene(
+        meshes=(
+            ExportMesh(
+                name="Triangle",
+                vertices=(
+                    ExportVertex((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), None, ()),
+                    ExportVertex((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), None, ()),
+                    ExportVertex((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), None, ()),
+                ),
+                indices=(0, 1, 2),
+                material_names=("Body",),
+            ),
+        ),
+        skeletons=(ExportSkeleton("Rig", (ExportBone("Root", "", identity, granny_rest_local=identity),)),),
+        animations=(
+            ExportAnimation(
+                name="Move",
+                duration=1.0 / 24.0,
+                time_step=1.0 / 24.0,
+                track_group_name="Rig",
+                tracks=(
+                    ExportTransformTrack(
+                        bone="Root",
+                        samples=(
+                            ExportTransformSample(1.0, 0.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+                            ExportTransformSample(2.0, 1.0 / 24.0, (1.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    loaded = load_sections(read_gr2(write_raw_gr2(tmp_path / "animated.gr2", scene)))
+    animation_set = extract_animation_set(loaded)
+    assert len(animation_set.track_groups) == 1
+    assert len(animation_set.animations) == 1
+    assert animation_set.animations[0].track_group_names == ("Rig",)
+    track = animation_set.track_groups[0].transform_tracks[0]
+    assert track.name == "Root"
+    assert track.position.codec == "LegacyCurve32f"
+    assert track.position.dimension == 3
+    assert track.position.control_values == ((0.0, 0.0, 0.0), (1.0, 0.0, 0.0))
+    assert track.orientation.dimension == 4
+    assert len(track.scale_shear.sample_value) == 9 or len(track.scale_shear.control_values[0]) == 9
+
+
+def test_raw_writer_allows_animation_only_files(tmp_path):
+    from io_scene_gr2.gr2.export import ExportAnimation, ExportScene, ExportTransformSample, ExportTransformTrack
+    from io_scene_gr2.gr2.parse import summarize_root_object
+    from io_scene_gr2.gr2.write import write_raw_gr2
+
+    scene = ExportScene(
+        meshes=(),
+        skeletons=(),
+        animations=(
+            ExportAnimation(
+                name="Idle",
+                duration=1.0 / 24.0,
+                time_step=1.0 / 24.0,
+                track_group_name="Bip01",
+                tracks=(
+                    ExportTransformTrack(
+                        bone="Bip01",
+                        samples=(
+                            ExportTransformSample(1.0, 0.0, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0)),
+                            ExportTransformSample(2.0, 1.0 / 24.0, (0.0, 0.0, 1.0), (0.0, 0.0, 0.0, 1.0)),
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    loaded = load_sections(read_gr2(write_raw_gr2(tmp_path / "animation_only.gr2", scene)))
+    root = summarize_root_object(loaded)
+    animation_set = extract_animation_set(loaded)
+    assert root["Meshes"]["count"] == 0
+    assert root["Animations"]["count"] == 1
+    assert animation_set.animations[0].name == "Idle"
+    assert animation_set.track_groups[0].transform_tracks[0].name == "Bip01"
+
+
+def test_bitknit2_stored_encoder_round_trips_small_payloads():
+    from io_scene_gr2.gr2.bitknit2_encode import encode_bitknit2_stored
+    from io_scene_gr2.gr2.decompress.bitknit import decompress_bitknit
+    from io_scene_gr2.gr2.file import GR2Section
+
+    payloads = (
+        b"\x00",
+        b"hello bitknit2",
+        bytes(range(64)),
+        bytes((index * 37 + 11) & 0xFF for index in range(257)),
+    )
+    for payload in payloads:
+        encoded = encode_bitknit2_stored(payload)
+        section = GR2Section(
+            index=0,
+            compression=COMPRESSION_BITKNIT2,
+            data_offset=0,
+            data_size=len(encoded),
+            expanded_size=len(payload),
+            internal_alignment=4,
+            first_16bit=0,
+            first_8bit=0,
+            pointer_fixup_offset=0,
+            pointer_fixup_count=0,
+            mixed_marshalling_offset=0,
+            mixed_marshalling_count=0,
+        )
+        assert decompress_bitknit(section, encoded) == payload
+
+
+def test_bitknit2_literal_encoder_round_trips_small_payloads():
+    from io_scene_gr2.gr2.bitknit2_encode import encode_bitknit2_literals
+    from io_scene_gr2.gr2.decompress.bitknit import decompress_bitknit
+    from io_scene_gr2.gr2.file import GR2Section
+
+    payloads = (
+        b"\x00",
+        b"hello bitknit2",
+        bytes(range(64)),
+        bytes((index * 37 + 11) & 0xFF for index in range(257)),
+    )
+    for payload in payloads:
+        encoded = encode_bitknit2_literals(payload)
+        section = GR2Section(
+            index=0,
+            compression=COMPRESSION_BITKNIT2,
+            data_offset=0,
+            data_size=len(encoded),
+            expanded_size=len(payload),
+            internal_alignment=4,
+            first_16bit=0,
+            first_8bit=0,
+            pointer_fixup_offset=0,
+            pointer_fixup_count=0,
+            mixed_marshalling_offset=0,
+            mixed_marshalling_count=0,
+        )
+        assert decompress_bitknit(section, encoded) == payload
+
+
+def test_bitknit2_simple_lz_encoder_round_trips_and_shrinks_runs():
+    from io_scene_gr2.gr2.bitknit2_encode import encode_bitknit2_simple_lz
+    from io_scene_gr2.gr2.decompress.bitknit import decompress_bitknit
+    from io_scene_gr2.gr2.file import GR2Section
+
+    payload = b"\x00" * 1024
+    encoded = encode_bitknit2_simple_lz(payload)
+    section = GR2Section(
+        index=0,
+        compression=COMPRESSION_BITKNIT2,
+        data_offset=0,
+        data_size=len(encoded),
+        expanded_size=len(payload),
+        internal_alignment=4,
+        first_16bit=0,
+        first_8bit=0,
+        pointer_fixup_offset=0,
+        pointer_fixup_count=0,
+        mixed_marshalling_offset=0,
+        mixed_marshalling_count=0,
+    )
+    assert decompress_bitknit(section, encoded) == payload
+    assert len(encoded) < len(payload)
+
+
+def test_bitknit2_simple_lz_encoder_shrinks_repeated_patterns():
+    from io_scene_gr2.gr2.bitknit2_encode import encode_bitknit2_simple_lz
+    from io_scene_gr2.gr2.decompress.bitknit import decompress_bitknit
+    from io_scene_gr2.gr2.file import GR2Section
+
+    payload = (b"abcdefghi" * 80) + b"END"
+    encoded = encode_bitknit2_simple_lz(payload)
+    section = GR2Section(
+        index=0,
+        compression=COMPRESSION_BITKNIT2,
+        data_offset=0,
+        data_size=len(encoded),
+        expanded_size=len(payload),
+        internal_alignment=4,
+        first_16bit=0,
+        first_8bit=0,
+        pointer_fixup_offset=0,
+        pointer_fixup_count=0,
+        mixed_marshalling_offset=0,
+        mixed_marshalling_count=0,
+    )
+    assert decompress_bitknit(section, encoded) == payload
+    assert len(encoded) < len(payload)
+
+
+def test_bitknit2_simple_lz_encoder_shrinks_wider_distances():
+    from io_scene_gr2.gr2.bitknit2_encode import encode_bitknit2_simple_lz
+    from io_scene_gr2.gr2.decompress.bitknit import decompress_bitknit
+    from io_scene_gr2.gr2.file import GR2Section
+
+    payload = bytes(range(100)) * 10
+    encoded = encode_bitknit2_simple_lz(payload)
+    section = GR2Section(
+        index=0,
+        compression=COMPRESSION_BITKNIT2,
+        data_offset=0,
+        data_size=len(encoded),
+        expanded_size=len(payload),
+        internal_alignment=4,
+        first_16bit=0,
+        first_8bit=0,
+        pointer_fixup_offset=0,
+        pointer_fixup_count=0,
+        mixed_marshalling_offset=0,
+        mixed_marshalling_count=0,
+    )
+    assert decompress_bitknit(section, encoded) == payload
+    assert len(encoded) < len(payload)
+
+
+def test_bitknit2_simple_lz_encoder_emits_short_extended_match_streams():
+    from io_scene_gr2.gr2.bitknit2_encode import encode_bitknit2_simple_lz
+    from io_scene_gr2.gr2.decompress.bitknit import decompress_bitknit
+    from io_scene_gr2.gr2.file import GR2Section
+
+    payload = b"ABCD" * 1024
+    encoded = encode_bitknit2_simple_lz(payload)
+    section = GR2Section(
+        index=0,
+        compression=COMPRESSION_BITKNIT2,
+        data_offset=0,
+        data_size=len(encoded),
+        expanded_size=len(payload),
+        internal_alignment=4,
+        first_16bit=0,
+        first_8bit=0,
+        pointer_fixup_offset=0,
+        pointer_fixup_count=0,
+        mixed_marshalling_offset=0,
+        mixed_marshalling_count=0,
+    )
+    assert decompress_bitknit(section, encoded) == payload
+    assert len(encoded) <= 20
+
+
+def test_bitknit2_simple_lz_encoder_handles_multiple_blocks():
+    from io_scene_gr2.gr2.bitknit2_encode import encode_bitknit2_simple_lz
+    from io_scene_gr2.gr2.decompress.bitknit import decode_bitknit_state7_stream, decompress_bitknit
+    from io_scene_gr2.gr2.file import GR2Section
+
+    payload = b"ABCD" * 17500
+    encoded = encode_bitknit2_simple_lz(payload)
+    result = decode_bitknit_state7_stream(encoded, len(payload))
+    section = GR2Section(
+        index=0,
+        compression=COMPRESSION_BITKNIT2,
+        data_offset=0,
+        data_size=len(encoded),
+        expanded_size=len(payload),
+        internal_alignment=4,
+        first_16bit=0,
+        first_8bit=0,
+        pointer_fixup_offset=0,
+        pointer_fixup_count=0,
+        mixed_marshalling_offset=0,
+        mixed_marshalling_count=0,
+    )
+    assert result.block_count == 2
+    assert result.stopped is None
+    assert decompress_bitknit(section, encoded) == payload
+    assert len(encoded) < 128
+
+
+def test_bitknit2_writer_round_trips_triangle_mixed_sections(tmp_path):
+    from io_scene_gr2.gr2.export import ExportMesh, ExportScene, ExportVertex
+    from io_scene_gr2.gr2.write import write_bitknit2_gr2
+
+    scene = ExportScene(
+        meshes=(
+            ExportMesh(
+                name="Triangle",
+                vertices=(
+                    ExportVertex((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), None, ()),
+                    ExportVertex((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), None, ()),
+                    ExportVertex((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), None, ()),
+                ),
+                indices=(0, 1, 2),
+                material_names=("Body",),
+            ),
+        ),
+        skeletons=(),
+    )
+    path = write_bitknit2_gr2(tmp_path / "triangle_bitknit2.gr2", scene)
+    gr2 = read_gr2(path)
+    assert gr2.sections[0].compression in (COMPRESSION_BITKNIT2, COMPRESSION_NONE)
+    assert all(
+        section.compression in (COMPRESSION_BITKNIT2, COMPRESSION_NONE)
+        for section in gr2.sections
+    )
+    assert any(
+        gr2.section_bytes(section).startswith(b"\xb1u")
+        for section in gr2.sections
+        if section.compression == COMPRESSION_BITKNIT2 and section.expanded_size
+    )
+    geometry = extract_mesh_geometries(load_sections(gr2))[0]
+    assert geometry.name == "Triangle"
+    assert geometry.triangles == ((0, 1, 2),)
+
+
+def test_bitknit2_writer_marks_weighted_vertex_section_mixed(tmp_path):
+    from io_scene_gr2.gr2.export import (
+        ExportBone,
+        ExportMesh,
+        ExportScene,
+        ExportSkeleton,
+        ExportVertex,
+        ExportVertexWeight,
+    )
+    from io_scene_gr2.gr2.write import write_bitknit2_gr2
+
+    identity = (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    )
+    scene = ExportScene(
+        meshes=(
+            ExportMesh(
+                name="WeightedTriangle",
+                vertices=(
+                    ExportVertex((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), (0.0, 1.0), (ExportVertexWeight("Root", 1.0),)),
+                    ExportVertex((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), (1.0, 1.0), (ExportVertexWeight("Child", 1.0),)),
+                    ExportVertex((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), (0.0, 0.0), (ExportVertexWeight("Root", 0.25), ExportVertexWeight("Child", 0.75))),
+                ),
+                indices=(0, 1, 2),
+                material_names=("Skin",),
+            ),
+        ),
+        skeletons=(
+            ExportSkeleton(
+                name="Rig",
+                bones=(
+                    ExportBone("Root", "", identity, granny_rest_local=identity, inverse_world_transform=identity),
+                    ExportBone("Child", "Root", identity, granny_rest_local=identity, inverse_world_transform=identity),
+                ),
+            ),
+        ),
+    )
+    gr2 = read_gr2(write_bitknit2_gr2(tmp_path / "weighted_bitknit2.gr2", scene))
+    assert gr2.sections[3].compression == COMPRESSION_BITKNIT2
+    assert gr2.sections[3].mixed_marshalling_count == 1
+    assert gr2.sections[3].first_16bit == 0
+    assert gr2.sections[3].first_8bit == 0
+    loaded = load_sections(gr2)
+    assert loaded.mixed_marshalling_fixups[0].count == 3
+    geometry = extract_mesh_geometries(loaded)[0]
+    assert geometry.name == "WeightedTriangle"
+    assert geometry.vertex_weights[1][0].bone_index == 1
+
+
+def test_bitknit2_full_writer_compresses_deformable_index_section(tmp_path):
+    from io_scene_gr2.gr2.export import (
+        ExportBone,
+        ExportMesh,
+        ExportScene,
+        ExportSkeleton,
+        ExportVertex,
+        ExportVertexWeight,
+    )
+    from io_scene_gr2.gr2.write import write_bitknit2_gr2
+
+    identity = (
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    )
+    vertices = tuple(
+        ExportVertex(
+            (float(index % 30), float(index // 30), 0.0),
+            (0.0, 0.0, 1.0),
+            None,
+            (ExportVertexWeight("Root", 1.0),),
+        )
+        for index in range(300)
+    )
+    indices = tuple(index % 300 for index in range(9000))
+    scene = ExportScene(
+        meshes=(ExportMesh("BigWeighted", vertices, indices, ("Skin",)),),
+        skeletons=(
+            ExportSkeleton(
+                "Rig",
+                (ExportBone("Root", "", identity, granny_rest_local=identity, inverse_world_transform=identity),),
+            ),
+        ),
+    )
+    gr2 = read_gr2(write_bitknit2_gr2(tmp_path / "weighted_indices_bitknit2.gr2", scene, full=True))
+    assert gr2.sections[4].compression == COMPRESSION_BITKNIT2
+    assert gr2.sections[4].data_size < gr2.sections[4].expanded_size
+    geometry = extract_mesh_geometries(load_sections(gr2))[0]
+    assert geometry.triangles[0] == (0, 1, 2)
+
+
+def test_export_manifest_includes_written_section_compression(tmp_path):
+    from io_scene_gr2.gr2.export import ExportMesh, ExportScene, ExportVertex, write_export_manifest
+    from io_scene_gr2.gr2.write import write_bitknit2_gr2
+
+    scene = ExportScene(
+        meshes=(
+            ExportMesh(
+                name="Triangle",
+                vertices=(
+                    ExportVertex((0.0, 0.0, 0.0), (0.0, 0.0, 1.0), None, ()),
+                    ExportVertex((1.0, 0.0, 0.0), (0.0, 0.0, 1.0), None, ()),
+                    ExportVertex((0.0, 1.0, 0.0), (0.0, 0.0, 1.0), None, ()),
+                ),
+                indices=(0, 1, 2),
+                material_names=("Body",),
+            ),
+        ),
+        skeletons=(),
+    )
+    gr2_path = write_bitknit2_gr2(tmp_path / "triangle_bitknit2.gr2", scene)
+    manifest_path = write_export_manifest(
+        tmp_path / "triangle_bitknit2.gr2.export.json",
+        scene,
+        gr2_path=gr2_path,
+    )
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    sections = payload["written_file"]["sections"]
+    assert len(sections) == 8
+    assert {section["compression_name"] for section in sections}
+
+
 def test_animation_metadata_pixo_run_when_available():
     path = SAMPLE_ROOT / "Granny-3D-SDK-main" / "tutorials" / "media" / "pixo_run.gr2"
     if not path.exists():
@@ -1201,6 +1652,16 @@ if __name__ == "__main__":
     test_animation_metadata_metin_legacy_curve_when_available()
     test_bitknit_chunk_fsm_entry_probe_when_available()
     test_bitknit_output_window_literals_and_matches()
+    test_bitknit2_stored_encoder_round_trips_small_payloads()
+    test_bitknit2_literal_encoder_round_trips_small_payloads()
+    test_bitknit2_simple_lz_encoder_round_trips_and_shrinks_runs()
+    test_bitknit2_simple_lz_encoder_shrinks_repeated_patterns()
+    test_bitknit2_simple_lz_encoder_shrinks_wider_distances()
+    test_bitknit2_simple_lz_encoder_emits_short_extended_match_streams()
+    test_bitknit2_simple_lz_encoder_handles_multiple_blocks()
+    with tempfile.TemporaryDirectory() as tmp:
+        test_bitknit2_writer_round_trips_triangle_mixed_sections(Path(tmp))
+        test_export_manifest_includes_written_section_compression(Path(tmp))
     test_missing_file()
     test_research_native_root_summary_when_available()
     test_research_native_mesh_summary_when_available()

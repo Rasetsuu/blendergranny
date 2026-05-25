@@ -48,12 +48,18 @@ shared libraries.
 | Mesh import | Working |
 | Skeleton import | Working |
 | Animation import | Working, needs broader visual QA |
-| Export | WIP: raw mesh + skeleton + weight `.gr2` writer works on local character round-trip |
+| Export | WIP: raw mesh/skeleton/weight/animation `.gr2` writer works on local round-trips |
+| BitKnit2 export | Working with fast/full modes; full mode compresses sections 0/3/4/6 |
 
 Current exporter writes uncompressed mesh geometry, UVs, material slots, triangle
 material groups, texture paths/sizes, skeleton names/parents, imported Granny
 bind transforms, bone bindings, vertex weights, and 16-bit/32-bit triangle
-indices. Animations and BitKnit2 export are next milestones.
+indices, and animation tracks. Native BitKnit2 export uses the clean entropy
+encoder for loader-safe sections. Fast mode compresses main/type data. Full mode
+also compresses deformable vertices and deformable indices, and is slower. Files
+stay SDK-free while preserving loader compatibility.
+No Granny SDK source, DLL, preprocessor, Wine bridge, or external proprietary
+tool is bundled or required by the published addon.
 
 Exported raw files include Granny-compatible file CRCs computed over the section
 table and following payload bytes.

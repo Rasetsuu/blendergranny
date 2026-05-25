@@ -58,9 +58,33 @@ class ExportSkeleton:
 
 
 @dataclass(frozen=True)
+class ExportTransformSample:
+    frame: float
+    time: float
+    position: tuple[float, float, float]
+    orientation_xyzw: tuple[float, float, float, float]
+
+
+@dataclass(frozen=True)
+class ExportTransformTrack:
+    bone: str
+    samples: tuple[ExportTransformSample, ...]
+
+
+@dataclass(frozen=True)
+class ExportAnimation:
+    name: str
+    duration: float
+    time_step: float
+    track_group_name: str
+    tracks: tuple[ExportTransformTrack, ...]
+
+
+@dataclass(frozen=True)
 class ExportScene:
     meshes: tuple[ExportMesh, ...]
     skeletons: tuple[ExportSkeleton, ...]
+    animations: tuple[ExportAnimation, ...] = ()
 
     @property
     def mesh_count(self) -> int:
@@ -78,6 +102,10 @@ class ExportScene:
     def triangle_count(self) -> int:
         return sum(mesh.triangle_count for mesh in self.meshes)
 
+    @property
+    def animation_count(self) -> int:
+        return len(self.animations)
+
 
 def collect_export_scene(
     context,
@@ -93,16 +121,25 @@ def collect_export_scene(
     mesh_objects = [obj for obj in objects if getattr(obj, "type", None) == "MESH"]
     armatures = _referenced_armatures(mesh_objects)
     armatures.extend(obj for obj in objects if getattr(obj, "type", None) == "ARMATURE" and obj not in armatures)
-    return ExportScene(
-        meshes=tuple(
+    meshes = tuple(
             _collect_mesh(context, obj, apply_modifiers=apply_modifiers, scale=scale, flip_uv_v=flip_uv_v)
             for obj in mesh_objects
-        ),
-        skeletons=tuple(_collect_skeleton(obj) for obj in armatures),
+        )
+    skeletons = tuple(_collect_skeleton(obj) for obj in armatures)
+    animations = tuple(
+        animation
+        for armature in armatures
+        for animation in (_collect_animation(context, armature),)
+        if animation is not None
+    )
+    return ExportScene(
+        meshes=meshes,
+        skeletons=skeletons,
+        animations=animations,
     )
 
 
-def write_export_manifest(path: str | Path, scene: ExportScene) -> Path:
+def write_export_manifest(path: str | Path, scene: ExportScene, *, gr2_path: str | Path | None = None) -> Path:
     """Write exporter manifest used to verify raw-writer inputs."""
 
     output_path = Path(path)
@@ -115,9 +152,35 @@ def write_export_manifest(path: str | Path, scene: ExportScene) -> Path:
             "skeleton_count": scene.skeleton_count,
             "vertex_count": scene.vertex_count,
             "triangle_count": scene.triangle_count,
+            "animation_count": scene.animation_count,
         },
         "scene": asdict(scene),
     }
+    if gr2_path is not None:
+        try:
+            from .file import read_gr2
+
+            gr2 = read_gr2(gr2_path)
+            payload["written_file"] = {
+                "path": str(Path(gr2_path)),
+                "sections": [
+                    {
+                        "index": section.index,
+                        "compression": section.compression,
+                        "compression_name": section.compression_name,
+                        "packed_size": section.data_size,
+                        "expanded_size": section.expanded_size,
+                        "ratio": (
+                            round(section.data_size / section.expanded_size, 6)
+                            if section.expanded_size
+                            else 1.0
+                        ),
+                    }
+                    for section in gr2.sections
+                ],
+            }
+        except Exception as exc:
+            payload["written_file_error"] = str(exc)
     output_path.write_text(json.dumps(payload, indent=2, sort_keys=True), encoding="utf-8")
     return output_path
 
@@ -259,6 +322,100 @@ def _collect_skeleton(obj) -> ExportSkeleton:
         name=obj.name,
         bones=bones,
         initial_placement=_skeleton_initial_placement(bones),
+    )
+
+
+def _collect_animation(context, armature) -> ExportAnimation | None:
+    animation_data = getattr(armature, "animation_data", None)
+    action = getattr(animation_data, "action", None) if animation_data is not None else None
+    if action is None:
+        return None
+    frame_start, frame_end = getattr(action, "frame_range", (1.0, 1.0))
+    start = int(round(frame_start))
+    end = int(round(frame_end))
+    if end < start:
+        start, end = end, start
+    fps = float(getattr(context.scene.render, "fps", 24) or 24)
+    time_step = 1.0 / fps if fps > 0.0 else 1.0 / 24.0
+    previous_frame = context.scene.frame_current
+    previous_action = action
+    tracks = []
+    try:
+        if animation_data is not None:
+            animation_data.action = action
+        for bone in armature.pose.bones:
+            samples = []
+            for frame in range(start, end + 1):
+                context.scene.frame_set(frame)
+                matrix = _granny_track_matrix(armature, bone)
+                quat = matrix.to_quaternion()
+                samples.append(
+                    ExportTransformSample(
+                        frame=float(frame),
+                        time=(frame - start) * time_step,
+                        position=(float(matrix.translation.x), float(matrix.translation.y), float(matrix.translation.z)),
+                        orientation_xyzw=(float(quat.x), float(quat.y), float(quat.z), float(quat.w)),
+                    )
+                )
+            if _track_has_motion(samples):
+                tracks.append(ExportTransformTrack(bone=bone.name, samples=tuple(samples)))
+    finally:
+        context.scene.frame_set(previous_frame)
+        if animation_data is not None:
+            animation_data.action = previous_action
+    duration = max(0.0, (end - start) * time_step)
+    return ExportAnimation(
+        name=action.name,
+        duration=duration,
+        time_step=time_step,
+        track_group_name=armature.name,
+        tracks=tuple(tracks),
+    )
+
+
+def _track_has_motion(samples: tuple[ExportTransformSample, ...] | list[ExportTransformSample]) -> bool:
+    if not samples:
+        return False
+    first = samples[0]
+    for sample in samples[1:]:
+        if _distance_sq(first.position, sample.position) > 1e-10:
+            return True
+        if _distance_sq(first.orientation_xyzw, sample.orientation_xyzw) > 1e-10:
+            return True
+    return True
+
+
+def _distance_sq(left, right) -> float:
+    return sum((float(a) - float(b)) ** 2 for a, b in zip(left, right))
+
+
+def _granny_track_matrix(armature, pose_bone):
+    basis = pose_bone.matrix_basis.copy()
+    data_bone = armature.data.bones.get(pose_bone.name)
+    if data_bone is None:
+        return basis
+    rest = _matrix_from_prop(data_bone, "gr2_granny_rest_local")
+    remap = _matrix_from_prop(data_bone, "gr2_axis_remap")
+    if rest is None:
+        return basis
+    if remap is not None:
+        return rest @ remap @ basis @ remap.inverted()
+    return rest @ basis
+
+
+def _matrix_from_prop(item, name: str):
+    values = item.get(name)
+    if values is None or len(values) != 16:
+        return None
+    from mathutils import Matrix  # type: ignore
+
+    return Matrix(
+        (
+            values[0:4],
+            values[4:8],
+            values[8:12],
+            values[12:16],
+        )
     )
 
 

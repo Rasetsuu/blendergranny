@@ -21,7 +21,11 @@ def main() -> int:
     io_scene_gr2.register()
     _make_test_scene(bpy)
     args.output.parent.mkdir(parents=True, exist_ok=True)
-    result = bpy.ops.export_scene.gr2_native(filepath=str(args.output), selected_only=False)
+    result = bpy.ops.export_scene.gr2_native(
+        filepath=str(args.output),
+        selected_only=False,
+        export_compression=args.compression,
+    )
     manifest_path = args.output.with_suffix(args.output.suffix + ".export.json")
     payload = json.loads(manifest_path.read_text(encoding="utf-8"))
     from io_scene_gr2.gr2.file import read_gr2  # type: ignore
@@ -32,6 +36,7 @@ def main() -> int:
     print(
         json.dumps(
             {
+                "compression": args.compression,
                 "result": sorted(result),
                 "summary": payload["summary"],
                 "reimport_meshes": len(exported),
@@ -75,6 +80,7 @@ def _make_test_scene(bpy) -> None:
 def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--output", type=Path, default=Path("dist/export_smoke/test.gr2"))
+    parser.add_argument("--compression", choices=("RAW", "BITKNIT2_FAST", "BITKNIT2"), default="RAW")
     return parser.parse_args(argv)
 
 

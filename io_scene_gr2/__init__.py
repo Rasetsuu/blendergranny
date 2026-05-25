@@ -3,7 +3,7 @@
 bl_info = {
     "name": "Granny2 Native (.gr2)",
     "author": "ciupix + Codex",
-    "version": (0, 1, 43),
+    "version": (0, 1, 61),
     "blender": (3, 6, 0),
     "location": "File > Import-Export",
     "description": "Import and export Granny2 .gr2 files with native parsers",
@@ -16,13 +16,13 @@ def _load_bpy():
         import bpy  # type: ignore
         from bpy_extras.io_utils import ExportHelper, ImportHelper  # type: ignore
         from pathlib import Path
-        from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty  # type: ignore
+        from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty  # type: ignore
     except Exception:
-        return None, None, None, None, None, None, None, None
-    return bpy, ExportHelper, ImportHelper, Path, BoolProperty, FloatProperty, IntProperty, StringProperty
+        return None, None, None, None, None, None, None, None, None
+    return bpy, ExportHelper, ImportHelper, Path, BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty
 
 
-bpy, ExportHelper, ImportHelper, Path, BoolProperty, FloatProperty, IntProperty, StringProperty = _load_bpy()
+bpy, ExportHelper, ImportHelper, Path, BoolProperty, EnumProperty, FloatProperty, IntProperty, StringProperty = _load_bpy()
 
 
 if bpy is not None:
@@ -34,6 +34,34 @@ if bpy is not None:
 
         filename_ext = ".gr2"
         filter_glob: StringProperty(default="*.gr2;*.GR2", options={"HIDDEN"})
+        import_mode: EnumProperty(
+            name="Import Mode",
+            description="Choose whether selected file is a model or an animation file",
+            items=(
+                ("MODEL", "Model / Mesh GR2", "Import meshes, skeletons, and optional paired animation"),
+                ("ANIMATION_TO_SELECTED", "Import Animation Only", "Import animation .gr2 as editable action, creating a preview armature when needed"),
+            ),
+            default="MODEL",
+        )
+        armature_display_type: EnumProperty(
+            name="Armature Style",
+            description="Viewport display style for imported GR2 armatures",
+            items=(
+                ("STICK", "Stick", "Thin stick bones"),
+                ("WIRE", "Wire", "Wire bones"),
+                ("BBONE", "B-Bone", "Large editable bones"),
+                ("ENVELOPE", "Envelope", "Envelope bones"),
+                ("OCTAHEDRAL", "Octahedral", "Classic Blender bones"),
+            ),
+            default="STICK",
+        )
+        armature_bone_size: FloatProperty(
+            name="Bone Display Size",
+            description="Scale preview/imported bone display length",
+            default=1.0,
+            min=0.01,
+            max=20.0,
+        )
         scale: FloatProperty(
             name="Scale",
             description="Scale imported vertex positions",
@@ -100,6 +128,30 @@ if bpy is not None:
             default="",
         )
 
+        def draw(self, context):
+            layout = self.layout
+            layout.prop(self, "import_mode")
+            layout.prop(self, "armature_display_type")
+            layout.prop(self, "armature_bone_size")
+            if self.import_mode == "ANIMATION_TO_SELECTED":
+                box = layout.box()
+                box.label(text="Select armature to apply action.")
+                box.label(text="If none selected, creates preview armature from tracks.")
+                return
+            layout.prop(self, "scale")
+            layout.prop(self, "max_meshes")
+            layout.prop(self, "import_uvs")
+            layout.prop(self, "flip_uv_v")
+            layout.prop(self, "import_vertices_without_faces")
+            layout.prop(self, "import_vertex_groups")
+            layout.prop(self, "import_armatures")
+            layout.prop(self, "import_animations")
+            layout.prop(self, "shade_smooth")
+            if self.import_animations:
+                layout.prop(self, "animation_filepath")
+            layout.prop(self, "load_textures")
+            layout.prop(self, "texture_search_roots")
+
         def execute(self, context):
             from .gr2.file import read_gr2
             from .gr2.fixup import load_sections
@@ -111,6 +163,22 @@ if bpy is not None:
             gr2_file = read_gr2(self.filepath)
             try:
                 loaded = load_sections(gr2_file)
+                if self.import_mode == "ANIMATION_TO_SELECTED":
+                    animation_set = extract_animation_set(loaded)
+                    targets = _selected_armatures(context)
+                    if not targets:
+                        targets = _create_preview_armatures_from_animation(
+                            context,
+                            context.collection,
+                            animation_set,
+                            self.scale,
+                            _import_axis_matrix(loaded),
+                            self.armature_display_type,
+                            self.armature_bone_size,
+                        )
+                    created = _create_animation_actions(animation_set, targets, context.scene)
+                    self.report({"INFO"}, f"Imported {len(targets)} preview rigs, {created} actions from {gr2_file.path.name}")
+                    return {"FINISHED"}
                 geometries = extract_mesh_geometries(loaded, max_meshes=self.max_meshes)
                 skeletons = extract_skeletons(loaded) if self.import_armatures else ()
                 animation_loaded = loaded
@@ -122,11 +190,24 @@ if bpy is not None:
                 return {"CANCELLED"}
 
             collection = context.collection
+            axis_matrix = _import_axis_matrix(loaded)
             armatures = [
-                _create_armature_object(context, collection, skeleton, self.scale)
+                _create_armature_object(
+                    context,
+                    collection,
+                    skeleton,
+                    self.scale,
+                    axis_matrix,
+                    self.armature_display_type,
+                    self.armature_bone_size,
+                )
                 for skeleton in skeletons
                 if skeleton.bones
             ]
+            if self.import_animations and animation_set is not None and not armatures:
+                selected_armatures = _selected_armatures(context)
+                if selected_armatures:
+                    armatures = selected_armatures
             if animation_set is not None:
                 _create_animation_actions(animation_set, armatures, context.scene)
             texture_roots = _parse_texture_roots(self.texture_search_roots)
@@ -135,11 +216,7 @@ if bpy is not None:
                 if not geometry.triangles and not self.import_vertices_without_faces:
                     continue
                 vertices = [
-                    (
-                        position[0] * self.scale,
-                        position[1] * self.scale,
-                        position[2] * self.scale,
-                    )
+                    tuple(axis_matrix @ _Vector(position) * self.scale)
                     for position in geometry.positions
                 ]
                 mesh = bpy.data.meshes.new(geometry.name)
@@ -236,10 +313,20 @@ if bpy is not None:
             description="Convert Blender UV V back to Granny image-space V",
             default=True,
         )
+        export_compression: EnumProperty(
+            name="Compression",
+            description="GR2 section compression for export",
+            items=(
+                ("RAW", "Raw", "Uncompressed GR2"),
+                ("BITKNIT2_FAST", "BitKnit2 Fast", "Compress loader-safe main/type sections"),
+                ("BITKNIT2", "BitKnit2 Full", "Also compress deformable vertices and indices; slower"),
+            ),
+            default="RAW",
+        )
 
         def execute(self, context):
             from .gr2.export import collect_export_scene, write_export_manifest
-            from .gr2.write import write_raw_gr2
+            from .gr2.write import write_bitknit2_gr2, write_raw_gr2
 
             scene = collect_export_scene(
                 context,
@@ -248,21 +335,27 @@ if bpy is not None:
                 scale=self.scale,
                 flip_uv_v=self.flip_uv_v,
             )
-            if not scene.meshes:
-                self.report({"ERROR"}, "No mesh objects available for GR2 export")
+            if not scene.meshes and not scene.animations:
+                self.report({"ERROR"}, "No meshes or armature actions available for GR2 export")
                 return {"CANCELLED"}
 
             try:
-                write_raw_gr2(self.filepath, scene)
+                if self.export_compression in {"BITKNIT2", "BITKNIT2_FAST"}:
+                    write_bitknit2_gr2(self.filepath, scene, full=self.export_compression == "BITKNIT2")
+                    compression_name = "BitKnit2"
+                else:
+                    write_raw_gr2(self.filepath, scene)
+                    compression_name = "raw"
             except ValueError as exc:
                 self.report({"ERROR"}, str(exc))
                 return {"CANCELLED"}
             manifest_path = Path(self.filepath).with_suffix(Path(self.filepath).suffix + ".export.json")
-            write_export_manifest(manifest_path, scene)
+            write_export_manifest(manifest_path, scene, gr2_path=self.filepath)
             self.report(
                 {"INFO"},
                 (
-                    f"Exported raw GR2: {scene.mesh_count} meshes, {scene.skeleton_count} skeletons, "
+                    f"Exported {compression_name} GR2: {scene.mesh_count} meshes, {scene.skeleton_count} skeletons, "
+                    f"{scene.animation_count} animations, "
                     f"{scene.vertex_count} vertices, {scene.triangle_count} triangles"
                 ),
             )
@@ -273,11 +366,11 @@ if bpy is not None:
         self.layout.operator(EXPORT_SCENE_OT_gr2_native.bl_idname, text="Granny2 Raw WIP (.gr2)")
 
 
-    def _create_armature_object(context, collection, skeleton, scale):
+    def _create_armature_object(context, collection, skeleton, scale, axis_matrix, display_type="STICK", bone_size=1.0):
         from mathutils import Matrix, Quaternion, Vector  # type: ignore
 
         armature_data = bpy.data.armatures.new(skeleton.name)
-        armature_data.display_type = "STICK"
+        armature_data.display_type = display_type
         armature_obj = bpy.data.objects.new(skeleton.name, armature_data)
         collection.objects.link(armature_obj)
 
@@ -287,15 +380,15 @@ if bpy is not None:
             obj.select_set(False)
         armature_obj.select_set(True)
         context.view_layer.objects.active = armature_obj
-        bpy.ops.object.mode_set(mode="EDIT")
+        _set_object_mode_safe("EDIT")
 
-        world_matrices = _bone_world_matrices(skeleton, Matrix, Quaternion, Vector, scale)
+        world_matrices = _bone_world_matrices(skeleton, Matrix, Quaternion, Vector, scale, axis_matrix)
         child_map = _bone_child_map(skeleton)
         edit_bones = {}
         for bone in skeleton.bones:
             matrix = world_matrices[bone.index]
             head = matrix.translation
-            tail = _bone_tail(skeleton, bone.index, world_matrices, child_map, Vector, scale)
+            tail = _bone_tail(skeleton, bone.index, world_matrices, child_map, Vector, scale * bone_size)
             edit_bone = armature_data.edit_bones.new(bone.name)
             edit_bone.head = head
             edit_bone.tail = tail
@@ -312,7 +405,7 @@ if bpy is not None:
             if roll_axis.length > 0.0001:
                 edit_bone.align_roll(roll_axis.normalized())
 
-        bpy.ops.object.mode_set(mode="OBJECT")
+        _set_object_mode_safe("OBJECT")
         for bone in skeleton.bones:
             pose_bone = armature_obj.pose.bones.get(bone.name)
             data_bone = armature_data.bones.get(bone.name)
@@ -338,12 +431,13 @@ if bpy is not None:
 
     def _create_animation_actions(animation_set, armatures, scene=None):
         if not animation_set.animations:
-            return
+            return 0
         armature_by_name = {armature.name: armature for armature in armatures}
         track_group_by_name = {track_group.name: track_group for track_group in animation_set.track_groups}
         fallback = armatures[0] if armatures else None
         max_frame = 1
         best_time_step = 0.0
+        created = 0
         for animation in animation_set.animations:
             frame_count = max(1, int(round(animation.duration / animation.time_step))) if animation.time_step > 0 else 1
             max_frame = max(max_frame, frame_count + 1)
@@ -380,6 +474,7 @@ if bpy is not None:
                     float(frame_count + 1),
                 )
                 action["gr2_static_keyed_bones"] = keyed_bones
+                created += 1
         if scene is not None and max_frame > 1:
             scene.frame_start = 1
             scene.frame_end = max_frame
@@ -387,6 +482,281 @@ if bpy is not None:
             if best_time_step > 0:
                 fps = max(1, min(240, int(round(1.0 / best_time_step))))
                 scene.render.fps = fps
+        return created
+
+
+    def _selected_armatures(context):
+        armatures = []
+        active = getattr(context.view_layer.objects, "active", None)
+        if getattr(active, "type", None) == "ARMATURE":
+            armatures.append(active)
+        for obj in getattr(context, "selected_objects", []) or []:
+            if getattr(obj, "type", None) == "ARMATURE" and obj not in armatures:
+                armatures.append(obj)
+        return armatures
+
+
+    def _create_preview_armatures_from_animation(context, collection, animation_set, scale, axis_matrix, display_type="STICK", bone_size=1.0):
+        armatures = []
+        track_group_by_name = {track_group.name: track_group for track_group in animation_set.track_groups}
+        names = set()
+        for animation in animation_set.animations:
+            for name in animation.track_group_names:
+                if name in track_group_by_name:
+                    names.add(name)
+        if not names:
+            names = {track_group.name for track_group in animation_set.track_groups}
+        for name in sorted(names):
+            track_group = track_group_by_name.get(name)
+            if track_group is None or not track_group.transform_tracks:
+                continue
+            armatures.append(
+                _create_preview_armature_from_track_group(
+                    context,
+                    collection,
+                    track_group,
+                    scale,
+                    axis_matrix,
+                    display_type,
+                    bone_size,
+                )
+            )
+        return armatures
+
+
+    def _create_preview_armature_from_track_group(context, collection, track_group, scale, axis_matrix, display_type="STICK", bone_size=1.0):
+        from mathutils import Matrix, Quaternion, Vector  # type: ignore
+
+        armature_data = bpy.data.armatures.new(track_group.name or "GR2 Animation Rig")
+        armature_data.display_type = display_type
+        armature_obj = bpy.data.objects.new(track_group.name or "GR2 Animation Rig", armature_data)
+        collection.objects.link(armature_obj)
+        armature_obj.show_in_front = True
+
+        _set_object_mode_safe("OBJECT")
+        previous_active = context.view_layer.objects.active
+        previous_selected = [obj for obj in context.view_layer.objects if obj.select_get()]
+        for obj in previous_selected:
+            obj.select_set(False)
+        armature_obj.select_set(True)
+        context.view_layer.objects.active = armature_obj
+        _set_object_mode_safe("EDIT")
+
+        tracks = list(track_group.transform_tracks)
+        track_by_name = {track.name: track for track in tracks}
+        parent_by_name = {track.name: _guess_track_parent(track.name, track_by_name, track_group.name) for track in tracks}
+        local_by_name = {track.name: _first_track_local_matrix(track, Matrix, Quaternion, Vector, scale) for track in tracks}
+        world_by_name = {}
+        pending = set(track_by_name)
+        while pending:
+            progressed = False
+            for name in list(pending):
+                parent = parent_by_name.get(name)
+                if parent and parent not in world_by_name:
+                    continue
+                local = local_by_name[name]
+                world = (world_by_name[parent] @ local) if parent else local
+                world_by_name[name] = axis_matrix.to_4x4() @ world
+                pending.remove(name)
+                progressed = True
+            if not progressed:
+                for name in list(pending):
+                    world_by_name[name] = axis_matrix.to_4x4() @ local_by_name[name]
+                    pending.remove(name)
+
+        children_by_name = {name: [] for name in track_by_name}
+        for name, parent in parent_by_name.items():
+            if parent in children_by_name:
+                children_by_name[parent].append(name)
+
+        edit_bones = {}
+        for name in _parent_first_names(track_by_name, parent_by_name):
+            world = world_by_name[name]
+            edit_bone = armature_data.edit_bones.new(name)
+            edit_bone.head = world.translation
+            edit_bone.tail = _preview_bone_tail(name, world, world_by_name, children_by_name, Vector, scale * bone_size)
+            edit_bone.roll = 0.0
+            parent_name = parent_by_name.get(name)
+            if parent_name in edit_bones:
+                edit_bone.parent = edit_bones[parent_name]
+            edit_bones[name] = edit_bone
+
+        _set_object_mode_safe("OBJECT")
+        for name, track in track_by_name.items():
+            bone = armature_data.bones.get(name)
+            if bone is None:
+                continue
+            bone["gr2_granny_rest_local"] = _matrix_to_tuple(local_by_name[name])
+        armature_obj["gr2_preview_from_animation"] = track_group.name
+        armature_obj["gr2_bone_count"] = len(track_by_name)
+        for obj in previous_selected:
+            obj.select_set(True)
+        armature_obj.select_set(True)
+        context.view_layer.objects.active = armature_obj if previous_active is None else previous_active
+        return armature_obj
+
+
+    def _set_object_mode_safe(mode):
+        try:
+            if bpy.ops.object.mode_set.poll():
+                bpy.ops.object.mode_set(mode=mode)
+        except RuntimeError:
+            pass
+
+
+    def _first_track_local_matrix(track, Matrix, Quaternion, Vector, scale):
+        position = (0.0, 0.0, 0.0)
+        orientation = (0.0, 0.0, 0.0, 1.0)
+        if track.position is not None:
+            if track.position.control_values:
+                position = track.position.control_values[0][:3]
+            elif len(track.position.sample_value) >= 3:
+                position = track.position.sample_value[:3]
+        if track.orientation is not None:
+            if track.orientation.control_values:
+                orientation = track.orientation.control_values[0][:4]
+            elif len(track.orientation.sample_value) >= 4:
+                orientation = track.orientation.sample_value[:4]
+        x, y, z, w = orientation[:4]
+        return Matrix.Translation(Vector(position[:3]) * scale) @ Quaternion((w, x, y, z)).to_matrix().to_4x4()
+
+
+    def _guess_track_parent(name, track_by_name, root_name):
+        if name == root_name or name == "Bip01":
+            return None
+        candidates = []
+        if name.endswith("Nub"):
+            candidates.append(name[:-3])
+        if name.startswith("Bip01 "):
+            rest = name[6:]
+            side = rest[:2] if rest[:2] in {"L ", "R "} else ""
+            part = rest[2:] if side else rest
+            prefix = "Bip01 " + side
+            chains = {
+                "Pelvis": "Bip01",
+                "Spine": "Bip01 Pelvis",
+                "Spine1": "Bip01 Spine",
+                "Spine2": "Bip01 Spine1",
+                "Neck": "Bip01 Spine2",
+                "Head": "Bip01 Neck",
+                "Clavicle": "Bip01 Spine2",
+                "UpperArm": prefix + "Clavicle",
+                "Forearm": prefix + "UpperArm",
+                "Hand": prefix + "Forearm",
+                "Thigh": "Bip01 Pelvis",
+                "Calf": prefix + "Thigh",
+                "Foot": prefix + "Calf",
+                "Toe0": prefix + "Foot",
+            }
+            if part in chains:
+                candidates.append(chains[part])
+            if part.startswith("Finger") and side:
+                base = part.removesuffix("Nub")
+                if base[-1:].isdigit() and len(base) > 7:
+                    if base[-1] == "1":
+                        candidates.append(prefix + base[:-1])
+                    elif base[-1] == "2":
+                        candidates.append(prefix + base[:-1] + "1")
+                candidates.append(prefix + "Hand")
+            if part.startswith("Ponytail"):
+                base = part.removesuffix("Nub")
+                if base[-1:].isdigit() and len(base) > len("Ponytail1"):
+                    candidates.append("Bip01 " + base[:-1])
+                candidates.append("Bip01 Head")
+        if "_" in name:
+            prefix, number = name.rsplit("_", 1)
+            if number.isdigit() and int(number) > 1:
+                candidates.append(f"{prefix}_{int(number) - 1:02d}")
+        for candidate in candidates:
+            if candidate in track_by_name and candidate != name:
+                return candidate
+        return root_name if root_name in track_by_name and root_name != name else None
+
+
+    def _parent_first_names(track_by_name, parent_by_name):
+        ordered = []
+        seen = set()
+
+        def visit(name):
+            if name in seen:
+                return
+            parent = parent_by_name.get(name)
+            if parent in track_by_name:
+                visit(parent)
+            seen.add(name)
+            ordered.append(name)
+
+        for name in sorted(track_by_name):
+            visit(name)
+        return ordered
+
+
+    def _preview_bone_tail(name, world, world_by_name, children_by_name, Vector, scale):
+        head = world.translation
+        for child_name in children_by_name.get(name, []):
+            child_head = world_by_name[child_name].translation
+            direction = child_head - head
+            if direction.length > 0.001:
+                return head + direction.normalized() * max(min(direction.length * 0.35, 6.0 * scale), 0.2 * scale)
+        direction = world.to_quaternion() @ Vector((1.0, 0.0, 0.0))
+        if direction.length <= 0.001:
+            direction = Vector((0.0, 0.25 * scale, 0.0))
+        return head + direction.normalized() * max(0.35 * scale, 0.001)
+
+
+    def _Vector(values):
+        from mathutils import Vector  # type: ignore
+
+        return Vector(values)
+
+
+    def _import_axis_matrix(loaded):
+        """Convert GR2 art-tool axes to Blender Z-up axes."""
+        from mathutils import Matrix, Vector  # type: ignore
+        from .gr2.fixup import PointerRef
+        from .gr2.types import summarize_object, summarize_root_object
+
+        root = summarize_root_object(loaded)
+        fields = {field["name"]: field for field in root.get("fields", [])}
+        art = fields.get("ArtToolInfo")
+        if not art or not art.get("target") or not art.get("reference_type"):
+            return Matrix.Identity(3)
+        art_ref = PointerRef(art["target"]["section"], art["target"]["offset"])
+        type_ref = PointerRef(art["reference_type"]["section"], art["reference_type"]["offset"])
+        info = summarize_object(loaded, art_ref, type_ref)
+        info_fields = {field["name"]: field for field in info.get("fields", [])}
+
+        right = _read_axis_vector(loaded, art_ref.section, info_fields.get("RightVector"))
+        up = _read_axis_vector(loaded, art_ref.section, info_fields.get("UpVector"))
+        back = _read_axis_vector(loaded, art_ref.section, info_fields.get("BackVector"))
+        if right is None or up is None or back is None:
+            return Matrix.Identity(3)
+        if (up - Vector((0.0, 0.0, 1.0))).length < 0.0001 and (back - Vector((0.0, -1.0, 0.0))).length < 0.0001:
+            return Matrix.Identity(3)
+
+        # Blender canonical axes for GR2 data: X=right, Y=-back, Z=up.
+        return Matrix(
+            (
+                (right.x, right.y, right.z),
+                (-back.x, -back.y, -back.z),
+                (up.x, up.y, up.z),
+            )
+        )
+
+
+    def _read_axis_vector(loaded, section, field):
+        if not field:
+            return None
+        from mathutils import Vector  # type: ignore
+        from .gr2.fixup import PointerRef
+        import struct
+
+        ref = PointerRef(section, field["offset"])
+        try:
+            values = struct.unpack("<3f", loaded.read_ref(ref, 12, fixed=False))
+        except Exception:
+            return None
+        return Vector(values)
 
 
     def _insert_static_pose_keys(action, armature, animation, track_group_by_name, end_frame):
@@ -579,8 +949,8 @@ if bpy is not None:
         return text.rsplit("/", 1)[-1] or "GR2 Action"
 
 
-    def _bone_world_matrices(skeleton, Matrix, Quaternion, Vector, scale):
-        inverse_world_matrices = _bone_inverse_world_matrices(skeleton, Matrix, Vector, scale)
+    def _bone_world_matrices(skeleton, Matrix, Quaternion, Vector, scale, axis_matrix):
+        inverse_world_matrices = _bone_inverse_world_matrices(skeleton, Matrix, Vector, scale, axis_matrix)
         if inverse_world_matrices is not None:
             return inverse_world_matrices
         matrices = []
@@ -591,10 +961,10 @@ if bpy is not None:
                 matrices.append(matrices[bone.parent_index] @ local)
             else:
                 matrices.append(local)
-        return matrices
+        return [axis_matrix.to_4x4() @ matrix for matrix in matrices]
 
 
-    def _bone_inverse_world_matrices(skeleton, Matrix, Vector, scale):
+    def _bone_inverse_world_matrices(skeleton, Matrix, Vector, scale, axis_matrix):
         matrices = []
         for bone in skeleton.bones:
             values = bone.inverse_world_transform
@@ -613,7 +983,7 @@ if bpy is not None:
             except Exception:
                 return None
             world.translation = Vector(world.translation) * scale
-            matrices.append(world)
+            matrices.append(axis_matrix.to_4x4() @ world)
         return matrices
 
 

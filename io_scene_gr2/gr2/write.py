@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import struct
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .constants import (
+    COMPRESSION_BITKNIT2,
     COMPRESSION_NONE,
     MAGIC_32LE,
     MAGIC_SIZE,
@@ -15,9 +16,11 @@ from .constants import (
 )
 from .export import ExportScene
 from .fixup import PointerRef
+from .bitknit2_encode import encode_bitknit2_native_safe
 from .types import (
     MT_ARRAY_OF_REFERENCES,
     MT_END,
+    MT_INLINE,
     MT_INT16,
     MT_INT32,
     MT_NORMAL_UINT8,
@@ -47,12 +50,21 @@ class _Fixup:
     target: PointerRef
 
 
+@dataclass(frozen=True)
+class _MixedFixup:
+    count: int
+    offset: int
+    type_ref: PointerRef
+
+
 @dataclass
 class _SectionBuilder:
     index: int
     data: bytearray
     fixups: list[_Fixup]
+    mixed_fixups: list[_MixedFixup] = field(default_factory=list)
     internal_alignment: int = 4
+    first_string_offset: int | None = None
 
     def tell(self) -> int:
         return len(self.data)
@@ -85,6 +97,8 @@ class _SectionBuilder:
 
     def c_string(self, value: str) -> int:
         raw = value.encode("utf-8", "replace") + b"\x00"
+        if self.first_string_offset is None:
+            self.first_string_offset = len(self.data)
         return self.bytes(raw, align=1)
 
     def pointer_to(self, source_offset: int, target: PointerRef) -> None:
@@ -93,6 +107,10 @@ class _SectionBuilder:
     def patch_pointer(self, source_offset: int, target: PointerRef) -> None:
         struct.pack_into("<I", self.data, source_offset, 0)
         self.pointer_to(source_offset, target)
+
+    def mixed_array(self, offset: int, count: int, type_ref: PointerRef) -> None:
+        if count > 0:
+            self.mixed_fixups.append(_MixedFixup(count, offset, type_ref))
 
 
 class _TypeWriter:
@@ -129,10 +147,25 @@ class _TypeWriter:
 
 
 def write_raw_gr2(path: str | Path, scene: ExportScene) -> Path:
-    """Write uncompressed mesh-only GR2 that this addon can re-import."""
+    return _write_gr2(path, scene, compression=COMPRESSION_NONE)
 
-    if not scene.meshes:
-        raise ValueError("cannot export GR2 with no meshes")
+
+def write_bitknit2_gr2(path: str | Path, scene: ExportScene, *, full: bool = True) -> Path:
+    sections = frozenset((0, 3, 4, 6) if full else (0, 6))
+    return _write_gr2(path, scene, compression=COMPRESSION_BITKNIT2, bitknit2_sections=sections)
+
+
+def _write_gr2(
+    path: str | Path,
+    scene: ExportScene,
+    *,
+    compression: int,
+    bitknit2_sections: frozenset[int] | None = None,
+) -> Path:
+    """Write uncompressed GR2 data that this addon can re-import."""
+
+    if not scene.meshes and not scene.animations:
+        raise ValueError("cannot export GR2 with no meshes or animations")
     sections = [_SectionBuilder(index, bytearray(), []) for index in range(SECTION_COUNT)]
     main = sections[0]
     skeleton_bone_names = tuple(bone.name for bone in scene.skeletons[0].bones) if scene.skeletons else ()
@@ -157,6 +190,8 @@ def write_raw_gr2(path: str | Path, scene: ExportScene) -> Path:
     topology_ref_array_offset = main.reserve(4 * len(scene.meshes))
     mesh_ref_array_offset = main.reserve(4 * len(scene.meshes))
     model_ref_array_offset = main.reserve(4)
+    track_group_ref_array_offset = main.reserve(4 * len(scene.animations))
+    animation_ref_array_offset = main.reserve(4 * len(scene.animations))
     skeleton_refs: list[PointerRef] = []
     bone_array_refs: list[PointerRef] = []
     material_refs: list[PointerRef] = []
@@ -177,6 +212,11 @@ def write_raw_gr2(path: str | Path, scene: ExportScene) -> Path:
     vertex_offsets: list[int] = []
     index_offsets: list[int] = []
     index32_flags: list[bool] = []
+    track_group_refs: list[PointerRef] = []
+    transform_track_array_refs: list[PointerRef] = []
+    transform_track_refs_by_animation: list[list[PointerRef]] = []
+    animation_track_group_array_refs: list[PointerRef] = []
+    animation_refs: list[PointerRef] = []
 
     for mesh, bone_bindings in zip(scene.meshes, mesh_bone_binding_plan):
         bone_bindings_by_mesh.append(bone_bindings)
@@ -197,7 +237,7 @@ def write_raw_gr2(path: str | Path, scene: ExportScene) -> Path:
 
     for mesh in scene.meshes:
         vertex_data_refs.append(PointerRef(0, main.reserve(28)))
-        topology_refs.append(PointerRef(0, main.reserve(72)))
+        topology_refs.append(PointerRef(0, main.reserve(88)))
         triangle_group_refs.append(PointerRef(0, main.reserve(12 * len(_triangle_groups(mesh)))))
         material_binding_refs.append(PointerRef(0, main.reserve(4 * len(mesh.material_names))))
         bone_binding_refs.append(PointerRef(0, main.reserve(36 * max(1, len(bone_bindings_by_mesh[len(bone_binding_refs)])))))
@@ -209,6 +249,17 @@ def write_raw_gr2(path: str | Path, scene: ExportScene) -> Path:
         mesh_refs.append(PointerRef(0, main.reserve(44)))
     model_mesh_binding_ref = PointerRef(0, main.reserve(4 * len(scene.meshes)))
     model_ref = PointerRef(0, main.reserve(92))
+    for animation in scene.animations:
+        track_group_refs.append(PointerRef(0, main.reserve(36)))
+        transform_track_array_refs.append(PointerRef(0, main.reserve(68 * len(animation.tracks))))
+        transform_track_refs_by_animation.append(
+            [
+                PointerRef(0, transform_track_array_refs[-1].offset + index * 68)
+                for index, _track in enumerate(animation.tracks)
+            ]
+        )
+        animation_track_group_array_refs.append(PointerRef(0, main.reserve(4)))
+        animation_refs.append(PointerRef(0, main.reserve(32)))
 
     from_file_name = Path(path).name
     from_file_offset = main.c_string(from_file_name)
@@ -217,11 +268,11 @@ def write_raw_gr2(path: str | Path, scene: ExportScene) -> Path:
     main.patch_pointer(root_offset + 8, PointerRef(0, from_file_offset))
     _write_art_tool_info(main, art_tool_info_ref.offset)
     _write_exporter_info(main, exporter_info_ref.offset)
-    root_texture_refs = [] if all_rigid else [texture_ref for texture_ref in texture_refs if texture_ref is not None]
-    root_material_refs = [] if all_rigid else material_refs
-    root_vertex_data_refs = [] if all_rigid else vertex_data_refs
-    root_topology_refs = [] if all_rigid else topology_refs
-    root_model_refs_count = 0 if all_rigid else 1
+    root_texture_refs = [texture_ref for texture_ref in texture_refs if texture_ref is not None]
+    root_material_refs = material_refs
+    root_vertex_data_refs = vertex_data_refs
+    root_topology_refs = topology_refs
+    root_model_refs_count = 1 if scene.meshes else 0
     _patch_reference_array_or_empty(main, root_offset + 12, len(root_texture_refs), PointerRef(0, texture_root_ref_array_offset))
     _patch_reference_array_or_empty(main, root_offset + 20, len(root_material_refs), PointerRef(0, material_ref_array_offset))
     _patch_reference_array_or_empty(main, root_offset + 28, len(skeleton_refs), PointerRef(0, skeleton_ref_array_offset))
@@ -229,7 +280,9 @@ def write_raw_gr2(path: str | Path, scene: ExportScene) -> Path:
     _patch_reference_array_or_empty(main, root_offset + 44, len(root_topology_refs), PointerRef(0, topology_ref_array_offset))
     _patch_reference_array_or_empty(main, root_offset + 52, len(mesh_refs), PointerRef(0, mesh_ref_array_offset))
     _patch_reference_array_or_empty(main, root_offset + 60, root_model_refs_count, PointerRef(0, model_ref_array_offset))
-    struct.pack_into("<IIIIII", main.data, root_offset + 68, 0, 0, 0, 0, 0, 0)
+    _patch_reference_array_or_empty(main, root_offset + 68, len(track_group_refs), PointerRef(0, track_group_ref_array_offset))
+    _patch_reference_array_or_empty(main, root_offset + 76, len(animation_refs), PointerRef(0, animation_ref_array_offset))
+    struct.pack_into("<II", main.data, root_offset + 84, 0, 0)
     for index, texture_ref in enumerate(root_texture_refs):
         main.patch_pointer(texture_root_ref_array_offset + index * 4, texture_ref)
     for index, skeleton_ref in enumerate(skeleton_refs):
@@ -245,6 +298,10 @@ def write_raw_gr2(path: str | Path, scene: ExportScene) -> Path:
         main.patch_pointer(model_mesh_binding_ref.offset + index * 4, mesh_ref)
     if root_model_refs_count:
         main.patch_pointer(model_ref_array_offset, model_ref)
+    for index, track_group_ref in enumerate(track_group_refs):
+        main.patch_pointer(track_group_ref_array_offset + index * 4, track_group_ref)
+    for index, animation_ref in enumerate(animation_refs):
+        main.patch_pointer(animation_ref_array_offset + index * 4, animation_ref)
 
     for index, skeleton in enumerate(scene.skeletons):
         _write_bones(main, bone_array_refs[index].offset, skeleton, root_identity=bool(skeleton.initial_placement))
@@ -258,11 +315,14 @@ def write_raw_gr2(path: str | Path, scene: ExportScene) -> Path:
 
     material_index_by_key = {material: index for index, material in enumerate(materials)}
     for index, mesh in enumerate(scene.meshes):
+        vertex_type_ref = PointerRef(6, type_writer.type_offsets[_vertex_type_name(bone_bindings_by_mesh[index])])
+        if compression == COMPRESSION_BITKNIT2 and vertex_section.index != 0:
+            vertex_section.mixed_array(vertex_offsets[index], len(mesh.vertices), vertex_type_ref)
         _write_material_bindings(
             main,
             material_binding_refs[index].offset,
             mesh,
-            [] if all_rigid else material_refs,
+            material_refs,
             material_index_by_key,
         )
         _write_triangle_groups(main, triangle_group_refs[index].offset, mesh)
@@ -278,7 +338,7 @@ def write_raw_gr2(path: str | Path, scene: ExportScene) -> Path:
             vertex_data_refs[index].offset,
             len(mesh.vertices),
             PointerRef(vertex_section.index, vertex_offsets[index]),
-            PointerRef(6, type_writer.type_offsets[_vertex_type_name(bone_bindings_by_mesh[index])]),
+            vertex_type_ref,
             len(_vertex_component_names(bone_bindings_by_mesh[index])),
             vertex_component_array_refs[index],
         )
@@ -318,18 +378,35 @@ def write_raw_gr2(path: str | Path, scene: ExportScene) -> Path:
         model_mesh_binding_ref,
         len(mesh_refs),
     )
+    for index, animation in enumerate(scene.animations):
+        _write_track_group(
+            main,
+            track_group_refs[index].offset,
+            animation,
+            transform_track_array_refs[index],
+        )
+        for track, track_ref in zip(animation.tracks, transform_track_refs_by_animation[index]):
+            _write_transform_track(main, track_ref.offset, track)
+        main.patch_pointer(animation_track_group_array_refs[index].offset, track_group_refs[index])
+        _write_animation(
+            main,
+            animation_refs[index].offset,
+            animation,
+            animation_track_group_array_refs[index],
+        )
 
     type_writer.finish()
     output = _assemble_file(
         sections,
         root_type=PointerRef(6, type_writer.type_offsets["Root"]),
         root_object=PointerRef(0, root_offset),
+        compression=compression,
+        bitknit2_sections=bitknit2_sections,
     )
     output_path = Path(path)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(output)
     return output_path
-
 
 def _build_type_tree(section: _SectionBuilder) -> _TypeWriter:
     writer = _TypeWriter(section)
@@ -423,6 +500,8 @@ def _build_type_tree(section: _SectionBuilder) -> _TypeWriter:
             (MT_REFERENCE_TO_ARRAY, "VertexToVertexMap", "Int32", 1),
             (MT_REFERENCE_TO_ARRAY, "VertexToTriangleMap", "Int32", 1),
             (MT_REFERENCE_TO_ARRAY, "SideToNeighborMap", "Int32", 1),
+            (MT_REFERENCE_TO_ARRAY, "PolygonIndexStarts", "Int32", 1),
+            (MT_REFERENCE_TO_ARRAY, "PolygonIndices", "Int32", 1),
             (MT_REFERENCE_TO_ARRAY, "BonesForTriangle", "Int32", 1),
             (MT_REFERENCE_TO_ARRAY, "TriangleToBoneIndices", "Int32", 1),
             (MT_REFERENCE_TO_ARRAY, "TriAnnotationSets", "TriAnnotationSet", 1),
@@ -466,8 +545,49 @@ def _build_type_tree(section: _SectionBuilder) -> _TypeWriter:
         ),
     )
     writer.add("ModelMeshBinding", ((MT_REFERENCE, "Mesh", "Mesh", 1),))
-    writer.add("TrackGroup", ())
-    writer.add("Animation", ())
+    writer.add(
+        "LegacyCurve32f",
+        (
+            (MT_INT32, "Degree", "", 1),
+            (MT_REFERENCE_TO_ARRAY, "Knots", "Real32", 1),
+            (MT_REFERENCE_TO_ARRAY, "Controls", "Real32", 1),
+        ),
+    )
+    writer.add(
+        "TransformTrack",
+        (
+            (MT_STRING, "Name", "", 1),
+            (MT_INT32, "Flags", "", 1),
+            (MT_INLINE, "OrientationCurve", "LegacyCurve32f", 1),
+            (MT_INLINE, "PositionCurve", "LegacyCurve32f", 1),
+            (MT_INLINE, "ScaleShearCurve", "LegacyCurve32f", 1),
+        ),
+    )
+    writer.add(
+        "TrackGroup",
+        (
+            (MT_STRING, "Name", "", 1),
+            (MT_REFERENCE_TO_ARRAY, "VectorTracks", "VectorTrack", 1),
+            (MT_REFERENCE_TO_ARRAY, "TransformTracks", "TransformTrack", 1),
+            (MT_REFERENCE_TO_ARRAY, "TextTracks", "TextTrack", 1),
+            (MT_INT32, "AccumulationFlags", "", 1),
+            (MT_REAL32, "LoopTranslation", "", 1),
+        ),
+    )
+    writer.add(
+        "Animation",
+        (
+            (MT_STRING, "Name", "", 1),
+            (MT_REAL32, "Duration", "", 1),
+            (MT_REAL32, "TimeStep", "", 1),
+            (MT_REAL32, "Oversampling", "", 1),
+            (MT_ARRAY_OF_REFERENCES, "TrackGroups", "TrackGroup", 1),
+            (MT_INT32, "DefaultLoopCount", "", 1),
+            (MT_INT32, "Flags", "", 1),
+        ),
+    )
+    writer.add("VectorTrack", ())
+    writer.add("TextTrack", ())
     writer.add("VertexAnnotationSet", ())
     writer.add("TriAnnotationSet", ())
     writer.add(
@@ -508,6 +628,7 @@ def _build_type_tree(section: _SectionBuilder) -> _TypeWriter:
     )
     writer.add("Int16", ((MT_INT16, "Int16", "", 1),))
     writer.add("Int32", ((MT_INT32, "Int32", "", 1),))
+    writer.add("Real32", ((MT_REAL32, "Real32", "", 1),))
     return writer
 
 
@@ -641,8 +762,8 @@ def _write_topology(
     _patch_reference_array(main, offset + 8, index_count, indices_ref)
     struct.pack_into("<II", main.data, offset + 16, 0, 0)
     vertex_to_vertex_ref, vertex_to_triangle_ref, side_to_neighbor_ref = map_refs
-    struct.pack_into("<IIIIII", main.data, offset + 24, 0, 0, 0, 0, 0, 0)
-    struct.pack_into("<IIIIII", main.data, offset + 48, 0, 0, 0, 0, 0, 0)
+    struct.pack_into("<IIIIIIII", main.data, offset + 24, 0, 0, 0, 0, 0, 0, 0, 0)
+    struct.pack_into("<IIIIIIII", main.data, offset + 56, 0, 0, 0, 0, 0, 0, 0, 0)
 
 
 def _write_mesh(
@@ -779,8 +900,69 @@ def _write_model(
         _pack_transform(main.data, offset + 8, initial_placement, flags=3)
     else:
         _pack_identity_transform(main.data, offset + 8)
-    _patch_reference_array(main, offset + 76, mesh_binding_count, mesh_bindings_ref)
+    _patch_reference_array_or_empty(main, offset + 76, mesh_binding_count, mesh_bindings_ref)
     struct.pack_into("<II", main.data, offset + 84, 0, 0)
+
+
+def _write_track_group(main: _SectionBuilder, offset: int, animation, transform_tracks_ref: PointerRef) -> None:
+    name_offset = main.c_string(animation.track_group_name or animation.name or "TrackGroup")
+    main.patch_pointer(offset, PointerRef(0, name_offset))
+    struct.pack_into("<II", main.data, offset + 4, 0, 0)
+    _patch_reference_array_or_empty(main, offset + 12, len(animation.tracks), transform_tracks_ref)
+    struct.pack_into("<II", main.data, offset + 20, 0, 0)
+    struct.pack_into("<if", main.data, offset + 28, 0, 0.0)
+
+
+def _write_transform_track(main: _SectionBuilder, offset: int, track) -> None:
+    name_offset = main.c_string(track.bone or "Bone")
+    main.patch_pointer(offset, PointerRef(0, name_offset))
+    struct.pack_into("<i", main.data, offset + 4, 0)
+    _write_legacy_curve(main, offset + 8, [sample.time for sample in track.samples], [sample.orientation_xyzw for sample in track.samples])
+    _write_legacy_curve(main, offset + 28, [sample.time for sample in track.samples], [sample.position for sample in track.samples])
+    identity_scale = tuple((1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0) for _sample in track.samples)
+    _write_legacy_curve(main, offset + 48, [sample.time for sample in track.samples], identity_scale)
+
+
+def _write_legacy_curve(
+    main: _SectionBuilder,
+    offset: int,
+    knots: list[float],
+    controls: list[tuple[float, ...]],
+) -> None:
+    if not controls:
+        knots = [0.0]
+        controls = [(0.0,)]
+    if not knots or len(knots) != len(controls):
+        knots = [float(index) for index in range(len(controls))]
+    dimension = len(controls[0])
+    if dimension <= 0:
+        dimension = 1
+        controls = [(0.0,) for _item in controls]
+    clean_controls = [tuple(float(value) for value in item[:dimension]) for item in controls]
+    knot_ref = PointerRef(0, main.reserve(4 * len(knots)))
+    control_ref = PointerRef(0, main.reserve(4 * len(clean_controls) * dimension))
+    for index, value in enumerate(knots):
+        struct.pack_into("<f", main.data, knot_ref.offset + index * 4, float(value))
+    flat = [value for item in clean_controls for value in item]
+    struct.pack_into("<" + "f" * len(flat), main.data, control_ref.offset, *flat)
+    struct.pack_into("<i", main.data, offset, 0)
+    _patch_reference_array(main, offset + 4, len(knots), knot_ref)
+    _patch_reference_array(main, offset + 12, len(flat), control_ref)
+
+
+def _write_animation(main: _SectionBuilder, offset: int, animation, track_groups_ref: PointerRef) -> None:
+    name_offset = main.c_string(animation.name or "Animation")
+    main.patch_pointer(offset, PointerRef(0, name_offset))
+    struct.pack_into(
+        "<fff",
+        main.data,
+        offset + 4,
+        float(animation.duration),
+        float(animation.time_step),
+        1.0,
+    )
+    _patch_reference_array(main, offset + 16, 1, track_groups_ref)
+    struct.pack_into("<ii", main.data, offset + 24, 0, 0)
 
 
 def _write_skeleton(main: _SectionBuilder, offset: int, skeleton, bones_ref: PointerRef) -> None:
@@ -1066,25 +1248,52 @@ def _patch_reference_array_or_empty(main: _SectionBuilder, offset: int, count: i
     _patch_reference_array(main, offset, count, target)
 
 
-def _assemble_file(sections: list[_SectionBuilder], *, root_type: PointerRef, root_object: PointerRef) -> bytes:
+def _assemble_file(
+    sections: list[_SectionBuilder],
+    *,
+    root_type: PointerRef,
+    root_object: PointerRef,
+    compression: int = COMPRESSION_NONE,
+    bitknit2_sections: frozenset[int] | None = None,
+) -> bytes:
+    encoded_sections = [
+        _encode_section_payload(section, compression, bitknit2_sections=bitknit2_sections)
+        for section in sections
+    ]
+    section_compressions = [item[0] for item in encoded_sections]
+    section_payloads = [item[1] for item in encoded_sections]
     data_offsets: list[int] = []
     cursor = DATA_START
-    for section in sections:
+    for section, payload in zip(sections, section_payloads):
         cursor = _align(cursor, section.internal_alignment)
         data_offsets.append(cursor)
-        cursor += len(section.data)
+        cursor += len(payload)
 
     fixup_offsets: list[int] = []
     fixup_blobs: list[bytes] = []
-    for section in sections:
+    mixed_offsets: list[int] = []
+    mixed_blobs: list[bytes] = []
+    mixed_fixup_counts: list[int] = []
+    for section, section_compression in zip(sections, section_compressions):
         cursor = _align(cursor, 4)
-        fixup_offsets.append(cursor if section.fixups else 0)
-        blob = b"".join(
+        fixup_offsets.append(cursor)
+        raw_blob = b"".join(
             struct.pack("<III", fixup.source.offset, fixup.target.section, fixup.target.offset)
-            for fixup in section.fixups
+            for fixup in sorted(section.fixups, key=lambda item: item.source.offset)
         )
+        blob = _encode_fixup_payload(raw_blob, section_compression)
         fixup_blobs.append(blob)
         cursor += len(blob)
+        mixed_offsets.append(cursor)
+        active_mixed_fixups = section.mixed_fixups if section_compression == COMPRESSION_BITKNIT2 else []
+        mixed_fixup_counts.append(len(active_mixed_fixups))
+        raw_mixed_blob = b"".join(
+            struct.pack("<IIII", fixup.count, fixup.offset, fixup.type_ref.section, fixup.type_ref.offset)
+            for fixup in sorted(active_mixed_fixups, key=lambda item: item.offset)
+        )
+        mixed_blob = _encode_fixup_payload(raw_mixed_blob, section_compression)
+        mixed_blobs.append(mixed_blob)
+        cursor += len(mixed_blob)
 
     total_size = cursor
     output = bytearray()
@@ -1114,34 +1323,88 @@ def _assemble_file(sections: list[_SectionBuilder], *, root_type: PointerRef, ro
             0,
         )
     )
-    for section, data_offset, fixup_offset in zip(sections, data_offsets, fixup_offsets):
+    for section, section_compression, payload, data_offset, fixup_offset, mixed_offset, mixed_count in zip(
+        sections,
+        section_compressions,
+        section_payloads,
+        data_offsets,
+        fixup_offsets,
+        mixed_offsets,
+        mixed_fixup_counts,
+    ):
+        first_16bit, first_8bit = _section_marshalling_boundaries(section, mixed_count=mixed_count)
         output.extend(
             struct.pack(
                 "<11I",
-                COMPRESSION_NONE,
+                section_compression,
                 data_offset,
-                len(section.data),
+                len(payload),
                 len(section.data),
                 section.internal_alignment,
-                len(section.data),
-                len(section.data),
+                first_16bit,
+                first_8bit,
                 fixup_offset,
                 len(section.fixups),
-                total_size,
-                0,
+                mixed_offset,
+                mixed_count,
             )
         )
-    for section, data_offset in zip(sections, data_offsets):
+    for payload, data_offset in zip(section_payloads, data_offsets):
         _pad_to(output, data_offset)
-        output.extend(section.data)
-    for blob, fixup_offset in zip(fixup_blobs, fixup_offsets):
+        output.extend(payload)
+    for blob, fixup_offset, mixed_blob, mixed_offset in zip(
+        fixup_blobs,
+        fixup_offsets,
+        mixed_blobs,
+        mixed_offsets,
+    ):
         if not blob:
+            pass
+        else:
+            _pad_to(output, fixup_offset)
+            output.extend(blob)
+        if not mixed_blob:
             continue
-        _pad_to(output, fixup_offset)
-        output.extend(blob)
+        _pad_to(output, mixed_offset)
+        output.extend(mixed_blob)
     _pad_to(output, total_size)
     _patch_crc(output, SECTION_ARRAY_OFFSET)
     return bytes(output)
+
+
+def _encode_section_payload(
+    section: _SectionBuilder,
+    compression: int,
+    *,
+    bitknit2_sections: frozenset[int] | None = None,
+) -> tuple[int, bytes]:
+    data = bytes(section.data)
+    if compression == COMPRESSION_NONE:
+        return COMPRESSION_NONE, data
+    if compression == COMPRESSION_BITKNIT2:
+        if not data:
+            return COMPRESSION_NONE, data
+        allowed_sections = bitknit2_sections or frozenset((0, 3, 6))
+        if section.index not in allowed_sections:
+            return COMPRESSION_NONE, data
+        encoded = encode_bitknit2_native_safe(data)
+        if len(encoded) >= len(data):
+            return COMPRESSION_NONE, data
+        return COMPRESSION_BITKNIT2, encoded
+    raise ValueError(f"unsupported GR2 export compression {compression}")
+
+
+def _encode_fixup_payload(data: bytes, compression: int) -> bytes:
+    if compression == COMPRESSION_BITKNIT2 and data:
+        encoded = encode_bitknit2_native_safe(data)
+        return struct.pack("<I", len(encoded)) + encoded
+    return data
+
+
+def _section_marshalling_boundaries(section: _SectionBuilder, *, mixed_count: int = 0) -> tuple[int, int]:
+    if mixed_count:
+        return 0, 0
+    return len(section.data), len(section.data)
 
 
 def _align(value: int, amount: int) -> int:

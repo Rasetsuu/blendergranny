@@ -12,7 +12,10 @@ from .decompress import decompress_section
 from .file import GR2File, GR2Section
 
 FAKE_POINTER_BASE = 0x10000000
-FAKE_SECTION_STRIDE = 0x100000
+# Must exceed any decompressed section size. Older v6/Oodle0 files can have
+# section 0 larger than 1 MiB; a 1 MiB stride made section-0 pointers decode
+# as section 1.
+FAKE_SECTION_STRIDE = 0x10000000
 
 
 class SectionBackend(Protocol):
@@ -198,9 +201,12 @@ def _read_fixup_blob(
     raw = gr2.data[offset : offset + span] if span is not None else gr2.data[offset:]
     if len(raw) >= 4:
         payload_size = struct.unpack_from("<I", raw, 0)[0]
-        payload = raw[4 : 4 + min(payload_size, max(0, len(raw) - 4))]
+        stored_size = min(payload_size, max(0, len(raw) - 4))
+        if raw[4:6] == b"\xb1\x75":
+            stored_size = min(payload_size + 2, max(0, len(raw) - 4))
+        payload = raw[4 : 4 + stored_size]
         if payload[:2] == b"\xb1\x75":
-            if len(payload) >= 48:
+            if len(payload) >= 2:
                 return _decompress_bitknit2_fixup_blob(
                     section_index,
                     payload,
